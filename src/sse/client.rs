@@ -1,7 +1,7 @@
 //! The client's end of a job's log: its event stream, read as entries.
 
 use futures_util::{Stream, StreamExt};
-use http::header;
+use http::{HeaderMap, header};
 use serde::de::DeserializeOwned;
 use sse_stream::SseStream;
 
@@ -13,12 +13,12 @@ use crate::{Body, Client, Error, error::refused, full};
 /// it lost, leaves the job running, and its log is all still there.
 const RESUMES: u32 = 5;
 
-/// The entries of the log at `path`, each read as an `E`, after the `after`th if given: as
-/// many as the server sends, until its `end`. A connection that breaks on the way, over TCP, is
-/// opened again after the last entry read, up to five times in a row, a little longer
-/// apart each time: the server gone for a moment, or a proxy in front of it answering `502` to
-/// `504` for it, is as a break. Over stdio, the connection is the server's process, and a break
-/// is the caller's at once.
+/// The entries of the log at `path`, asked for with `headers`, each read as an `E`, after the
+/// `after`th if given: as many as the server sends, until its `end`. A connection that breaks on
+/// the way, over TCP, is opened again after the last entry read, up to five times in a row, a
+/// little longer apart each time: the server gone for a moment, or a proxy in front of it
+/// answering `502` to `504` for it, is as a break. Over stdio, the connection is the server's
+/// process, and a break is the caller's at once.
 ///
 /// A stream the server ends before the `end`, having sent entries, is opened again at once after
 /// the last: one cut on the way reads on, and one whose job was removed is answered `404`. One
@@ -28,15 +28,16 @@ const RESUMES: u32 = 5;
 pub fn log<'a, E: DeserializeOwned + Send + 'a>(
     client: &'a Client,
     path: String,
+    headers: HeaderMap,
     after: Option<u64>,
 ) -> impl Stream<Item = Result<LogEntry<E>, Error>> + Send + use<'a, E> {
     async_stream::try_stream! {
-        let mut response = Some(open(client, &path, after).await?);
+        let mut response = Some(open(client, &path, &headers, after).await?);
         let (mut after, mut broken) = (after, 0);
         loop {
             let opened = match response.take() {
                 Some(opened) => Ok(opened),
-                None => open(client, &path, after).await,
+                None => open(client, &path, &headers, after).await,
             };
             // Why it is opened again, and whether that is its connection broken.
             let (broke, cut) = match opened {
@@ -62,7 +63,7 @@ pub fn log<'a, E: DeserializeOwned + Send + 'a>(
                         Some(e) => (e, true),
                         None if ended => return,
                         None if read => continue,
-                        None if !running(client, &path).await? => return,
+                        None if !running(client, &path, &headers).await? => return,
                         None => (Error::Transport(format!("{path} ended before its job")), false),
                     }
                 }
@@ -74,24 +75,34 @@ pub fn log<'a, E: DeserializeOwned + Send + 'a>(
                 Err(broke)?;
             }
             broken += 1;
-            crate::client::sleep(std::time::Duration::from_millis(250 << broken)).await;
+            let wait = std::time::Duration::from_millis(250 << broken);
+            // By the runtime's clock natively; by the browser's timer in one, whose future is
+            // not Send, on its one thread.
+            #[cfg(not(target_arch = "wasm32"))]
+            tokio::time::sleep(wait).await;
+            #[cfg(target_arch = "wasm32")]
+            send_wrapper::SendWrapper::new(gloo_timers::future::sleep(wait)).await;
         }
     }
 }
 
-/// The log at `path` asked for, after its `after`th entry if given.
+/// The log at `path` asked for with `headers`, after its `after`th entry if given.
 async fn open(
     client: &Client,
     path: &str,
+    headers: &HeaderMap,
     after: Option<u64>,
 ) -> Result<http::Response<Body>, Error> {
     let mut request = http::Request::get(path).header(header::ACCEPT, "text/event-stream");
     if let Some(after) = after {
         request = request.header("Last-Event-ID", after.to_string());
     }
-    let request = request
+    let mut request = request
         .body(full(Vec::new()))
         .map_err(|e| Error::Client(format!("not a request: {e}")))?;
+    for (name, value) in headers {
+        request.headers_mut().insert(name, value.clone());
+    }
     let response = client.send(request).await?;
     if !response.status().is_success() {
         return Err(refused(response).await);
@@ -99,11 +110,11 @@ async fn open(
     Ok(response)
 }
 
-/// Whether the job whose log is at `path`, `{job}/events`, runs still. A job removed is its
-/// refusal, `404`.
-async fn running(client: &Client, path: &str) -> Result<bool, Error> {
+/// Whether the job whose log is at `path`, `{job}/events`, runs still, asked with `headers`. A
+/// job removed is its refusal, `404`.
+async fn running(client: &Client, path: &str, headers: &HeaderMap) -> Result<bool, Error> {
     let job = path.strip_suffix("/events").unwrap_or(path);
-    let job: serde_json::Value = client.get(job).await?;
+    let job: serde_json::Value = client.get(job, headers.clone()).await?;
     Ok(job["running"].as_bool().unwrap_or(false))
 }
 

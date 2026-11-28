@@ -42,7 +42,7 @@ impl Over {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let url = format!("http://{}/", listener.local_addr().unwrap());
                 tokio::spawn(serve_tcp(router, listener));
-                Client::connect(&url, Auth::None, HeaderMap::new()).unwrap()
+                Client::connect(&url, Auth::None).unwrap()
             }
             Stdio => Client::embed(router),
         }
@@ -68,23 +68,38 @@ async fn json_methods(#[values(Tcp, Stdio)] over: Over) {
     let client = over.client(Router::new().route("/echo", any(echo))).await;
     let sent = json!({"cmd": ["ls", "-l"]});
     assert_eq!(
-        client.get::<Value>("/echo").await.unwrap(),
+        client
+            .get::<Value>("/echo", HeaderMap::new())
+            .await
+            .unwrap(),
         json!({"method": "GET", "sent": null})
     );
     assert_eq!(
-        client.post::<Value>("/echo", &sent).await.unwrap(),
+        client
+            .post::<Value>("/echo", HeaderMap::new(), &sent)
+            .await
+            .unwrap(),
         json!({"method": "POST", "sent": sent})
     );
     assert_eq!(
-        client.put::<Value>("/echo", &sent).await.unwrap(),
+        client
+            .put::<Value>("/echo", HeaderMap::new(), &sent)
+            .await
+            .unwrap(),
         json!({"method": "PUT", "sent": sent})
     );
     assert_eq!(
-        client.patch::<Value>("/echo", &sent).await.unwrap(),
+        client
+            .patch::<Value>("/echo", HeaderMap::new(), &sent)
+            .await
+            .unwrap(),
         json!({"method": "PATCH", "sent": sent})
     );
-    client.post_empty("/echo", &sent).await.unwrap();
-    client.delete("/echo").await.unwrap();
+    client
+        .post_empty("/echo", HeaderMap::new(), &sent)
+        .await
+        .unwrap();
+    client.delete("/echo", HeaderMap::new()).await.unwrap();
     client.close().await;
 }
 /// A non-2xx answer becomes `Error::Status` with the server's `code` and `message`.
@@ -99,17 +114,20 @@ async fn error_response(#[values(Tcp, Stdio)] over: Over) {
         }),
     );
     let client = over.client(router).await;
-    let error = client.get::<String>("/volumes/nothing").await.unwrap_err();
+    let error = client
+        .get::<String>("/volumes/nothing", HeaderMap::new())
+        .await
+        .unwrap_err();
     let Error::Status(404, message, _) = &error else {
         panic!("not a 404: {error:?}");
     };
     assert_eq!(message, "not_found: none");
     assert_eq!(error.code(), Some("not_found"));
 }
-/// A header set on the client is sent with every request until it is unset.
+/// A request's headers are sent with it, and with no other.
 #[rstest]
 #[tokio::test]
-async fn set_header(#[values(Tcp, Stdio)] over: Over) {
+async fn headers(#[values(Tcp, Stdio)] over: Over) {
     let project = HeaderName::from_static("x-project");
     let named = project.clone();
     let router = Router::new().route(
@@ -120,14 +138,13 @@ async fn set_header(#[values(Tcp, Stdio)] over: Over) {
         }),
     );
     let client = over.client(router).await;
-    let asked = || client.get::<Option<String>>("/project");
-    assert_eq!(asked().await.unwrap(), None);
-    client.set_header(project.clone(), Some(HeaderValue::from_static("demo")));
-    for _ in 0..2 {
-        assert_eq!(asked().await.unwrap().as_deref(), Some("demo"));
-    }
-    client.set_header(project, None);
-    assert_eq!(asked().await.unwrap(), None);
+    let demo = HeaderMap::from_iter([(project, HeaderValue::from_static("demo"))]);
+    let asked = client.get::<Option<String>>("/project", demo).await;
+    assert_eq!(asked.unwrap().as_deref(), Some("demo"));
+    let asked = client
+        .get::<Option<String>>("/project", HeaderMap::new())
+        .await;
+    assert_eq!(asked.unwrap(), None);
 }
 /// A path's segments are percent-encoded on the way and arrive decoded, with the query.
 #[rstest]
@@ -141,7 +158,7 @@ async fn path_and_query(#[values(Tcp, Stdio)] over: Over) {
         .await;
     let path = format!("/files/{}?depth=1", segments("dir/a b#한글.txt"));
     assert_eq!(
-        client.get::<Value>(&path).await.unwrap(),
+        client.get::<Value>(&path, HeaderMap::new()).await.unwrap(),
         json!({"path": "dir/a b#한글.txt", "query": "depth=1"})
     );
 }
@@ -157,7 +174,10 @@ async fn large_body(#[values(Tcp, Stdio)] over: Over) {
         .layer(axum::extract::DefaultBodyLimit::disable());
     let client = over.client(router).await;
     let sent = "0123456789abcdef".repeat(256 * 1024);
-    let echoed = client.post::<String>("/echo", &sent).await.unwrap();
+    let echoed = client
+        .post::<String>("/echo", HeaderMap::new(), &sent)
+        .await
+        .unwrap();
     assert!(echoed == sent, "{} bytes of {}", echoed.len(), sent.len());
 }
 
@@ -178,9 +198,11 @@ async fn concurrent_requests(#[values(Tcp, Stdio)] over: Over) {
         .route("/slow/{n}", get(slow))
         .with_state(in_flight.clone());
     let client = &over.client(router).await;
-    let answers = futures_util::future::join_all(
-        (0..16u32).map(|n| async move { client.get::<u32>(&format!("/slow/{n}")).await }),
-    )
+    let answers = futures_util::future::join_all((0..16u32).map(|n| async move {
+        client
+            .get::<u32>(&format!("/slow/{n}"), HeaderMap::new())
+            .await
+    }))
     .await;
     for (n, answer) in (0..16u32).zip(answers) {
         assert_eq!(answer.unwrap(), n);
@@ -198,7 +220,10 @@ async fn unauthorized(#[values(Tcp, Stdio)] over: Over) {
     let client = over.client(router).await;
     for status in [401, 403] {
         let path = format!("/{status}");
-        let error = client.get::<Value>(&path).await.unwrap_err();
+        let error = client
+            .get::<Value>(&path, HeaderMap::new())
+            .await
+            .unwrap_err();
         assert_eq!(error.status(), Some(status), "{error:?}");
         let request = ::http::Request::get(&path).body(full("")).unwrap();
         let error = client.send(request).await.unwrap_err();
@@ -224,7 +249,12 @@ async fn log_stream(#[values(Tcp, Stdio)] over: Over) {
     let client = over.client(router).await;
 
     log.push(Line::Stdout("a".into()));
-    let mut entries = std::pin::pin!(sse::log::<Line>(&client, "/jobs/j/events".into(), None));
+    let mut entries = std::pin::pin!(sse::log::<Line>(
+        &client,
+        "/jobs/j/events".into(),
+        HeaderMap::new(),
+        None
+    ));
     let first = entries.next().await.unwrap().unwrap();
     assert_eq!((first.id, first.entry), (1, Line::Stdout("a".into())));
     // Written while the stream is open.
@@ -236,7 +266,7 @@ async fn log_stream(#[values(Tcp, Stdio)] over: Over) {
     assert_eq!((last.id, last.entry), (3, Line::End { code: 0 }));
     assert!(entries.next().await.is_none());
 
-    let ids: Vec<_> = sse::log::<Line>(&client, "/jobs/j/events".into(), Some(1))
+    let ids: Vec<_> = sse::log::<Line>(&client, "/jobs/j/events".into(), HeaderMap::new(), Some(1))
         .map(|entry| entry.unwrap().id)
         .collect()
         .await;
@@ -283,10 +313,18 @@ async fn retry_until_ok(#[values(Tcp, Stdio)] over: Over) {
         .route("/written", put(written))
         .with_state(asked.clone());
     let client = over.client(router).await;
-    assert_eq!(client.get::<String>("/read").await.unwrap(), "read");
+    assert_eq!(
+        client
+            .get::<String>("/read", HeaderMap::new())
+            .await
+            .unwrap(),
+        "read"
+    );
     assert_eq!(asked.swap(0, SeqCst), 3);
     // A `PUT` makes nothing a second sending makes again.
-    let written = client.put::<String>("/written", &json!({})).await;
+    let written = client
+        .put::<String>("/written", HeaderMap::new(), &json!({}))
+        .await;
     assert_eq!(written.unwrap(), "written");
     assert_eq!(asked.swap(0, SeqCst), 2);
 }
@@ -309,7 +347,10 @@ async fn no_retry_on_quota(#[values(Tcp, Stdio)] over: Over) {
         .route("/quota", get(quota))
         .with_state(asked.clone());
     let client = over.client(router).await;
-    let error = client.get::<String>("/quota").await.unwrap_err();
+    let error = client
+        .get::<String>("/quota", HeaderMap::new())
+        .await
+        .unwrap_err();
     assert!(matches!(error, Error::Status(429, _, _)), "{error:?}");
     assert_eq!(error.code(), Some("quota"));
     assert_eq!(asked.load(SeqCst), 1);
@@ -345,12 +386,14 @@ async fn post_retried_only_on_capacity(#[values(Tcp, Stdio)] over: Over) {
         .with_state(asked.clone());
     let client = over.client(router).await;
     let error = client
-        .post::<String>("/made", &json!({}))
+        .post::<String>("/made", HeaderMap::new(), &json!({}))
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Status(503, _, _)), "{error:?}");
     assert_eq!(asked.swap(0, SeqCst), 1, "made once at most");
-    let made = client.post::<String>("/room", &json!({})).await;
+    let made = client
+        .post::<String>("/room", HeaderMap::new(), &json!({}))
+        .await;
     assert_eq!(made.unwrap(), "made");
     assert_eq!(asked.swap(0, SeqCst), 2, "nothing made: sent again");
 }
@@ -411,7 +454,7 @@ async fn retry_only_if_repeatable(#[values(Tcp, Stdio)] over: Over) {
     assert_eq!(answered.status(), 503);
     assert_eq!(asked.swap(0, SeqCst), 1, "a PUT with a condition goes once");
 
-    client.delete("/gone").await.unwrap();
+    client.delete("/gone", HeaderMap::new()).await.unwrap();
     assert_eq!(asked.swap(0, SeqCst), 2, "a DELETE goes again");
 
     let moved = ::http::Request::builder()
@@ -467,7 +510,7 @@ async fn log_resumes_after_disconnect(#[values(Tcp, Stdio)] over: Over) {
         .route("/log", get(log))
         .with_state(asked.clone());
     let client = over.client(router).await;
-    let read: Vec<_> = sse::log::<Line>(&client, "/log".into(), None)
+    let read: Vec<_> = sse::log::<Line>(&client, "/log".into(), HeaderMap::new(), None)
         .map(|entry| entry.map(|entry| entry.id))
         .collect()
         .await;
@@ -538,10 +581,15 @@ async fn log_resumes_after_early_end(#[values(Tcp, Stdio)] over: Over) {
         ("waiting", None, vec![Ok(1), Ok(2), Ok(3)]),
         ("ended", Some(3), vec![]),
     ] {
-        let entries: Vec<_> = sse::log::<Line>(&client, format!("/jobs/{job}/events"), after)
-            .map(|entry| entry.map(|entry| entry.id).map_err(|e| e.status()))
-            .collect()
-            .await;
+        let entries: Vec<_> = sse::log::<Line>(
+            &client,
+            format!("/jobs/{job}/events"),
+            HeaderMap::new(),
+            after,
+        )
+        .map(|entry| entry.map(|entry| entry.id).map_err(|e| e.status()))
+        .collect()
+        .await;
         assert_eq!(entries, read, "{job}");
     }
     assert_eq!(
@@ -559,7 +607,7 @@ async fn log_resumes_after_early_end(#[values(Tcp, Stdio)] over: Over) {
 }
 
 /// A WebSocket carries messages both ways as one stream of the HTTP/2 connection, with the
-/// subprotocol offered and the headers every request carries; the server closing it ends its
+/// subprotocol offered and the headers given; the server closing it ends its
 /// stream.
 #[rstest]
 #[tokio::test]
@@ -592,12 +640,15 @@ async fn websocket(#[values(Tcp, Stdio)] over: Over) {
     };
     // An extended CONNECT is a CONNECT, not a GET.
     let client = over.client(Router::new().route("/echo", any(echo))).await;
-    client.set_header(
+    let project = HeaderMap::from_iter([(
         HeaderName::from_static("x-project"),
-        Some(HeaderValue::from_static("p")),
-    );
+        HeaderValue::from_static("p"),
+    )]);
 
-    let mut socket = client.websocket("/echo", Some("tcp")).await.unwrap();
+    let mut socket = client
+        .websocket("/echo", project.clone(), Some("tcp"))
+        .await
+        .unwrap();
     let said = socket.next().await.unwrap().unwrap();
     assert_eq!(said, Message::Text("p tcp".into()));
     socket.send(Message::Binary("hi".into())).await.unwrap();
@@ -618,8 +669,14 @@ async fn websocket(#[values(Tcp, Stdio)] over: Over) {
     assert!(after.is_none(), "{after:?}");
 
     // Two at once, on the one connection.
-    let mut first = client.websocket("/echo", None).await.unwrap();
-    let mut second = client.websocket("/echo", None).await.unwrap();
+    let mut first = client
+        .websocket("/echo", project.clone(), None)
+        .await
+        .unwrap();
+    let mut second = client
+        .websocket("/echo", project.clone(), None)
+        .await
+        .unwrap();
     for socket in [&mut first, &mut second] {
         assert_eq!(
             socket.next().await.unwrap().unwrap(),
@@ -650,12 +707,12 @@ async fn websocket_refused(#[values(Tcp, Stdio)] over: Over) {
         .route("/gone", any(refuse))
         .route("/401", any(|| async { StatusCode::UNAUTHORIZED }));
     let client = over.client(router).await;
-    let Err(refused) = client.websocket("/gone", None).await else {
+    let Err(refused) = client.websocket("/gone", HeaderMap::new(), None).await else {
         panic!("opened");
     };
     assert_eq!(refused.status(), Some(404));
     assert_eq!(refused.code(), Some("not_found"));
-    let Err(refused) = client.websocket("/401", None).await else {
+    let Err(refused) = client.websocket("/401", HeaderMap::new(), None).await else {
         panic!("opened");
     };
     assert_eq!(refused.status(), Some(401));

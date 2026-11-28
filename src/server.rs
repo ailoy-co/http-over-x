@@ -282,18 +282,28 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let served = tokio::spawn(serve_tcp(router, listener));
-        let client =
-            std::sync::Arc::new(Client::connect(&url, Auth::None, HeaderMap::new()).unwrap());
-        assert_eq!(client.get::<String>("/ping").await.unwrap(), "pong");
+        let client = std::sync::Arc::new(Client::connect(&url, Auth::None).unwrap());
+        assert_eq!(
+            client
+                .get::<String>("/ping", HeaderMap::new())
+                .await
+                .unwrap(),
+            "pong"
+        );
 
         let waiting = tokio::spawn({
             let client = client.clone();
-            async move { client.get::<String>("/never").await }
+            async move { client.get::<String>("/never", HeaderMap::new()).await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         served.abort();
         assert!(waiting.await.unwrap().is_err());
-        assert!(client.get::<String>("/ping").await.is_err());
+        assert!(
+            client
+                .get::<String>("/ping", HeaderMap::new())
+                .await
+                .is_err()
+        );
     }
 
     /// What `serve_tls` does with a certificate is with the client's, which shows one

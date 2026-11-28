@@ -40,13 +40,12 @@ pub(in crate::client) struct Tcp {
     /// Ends in `/`, so a path joins under it.
     pub(super) base: Url,
     pub(super) credentials: Arc<Credentials>,
-    pub(super) headers: Shared<HeaderMap>,
 }
 
 impl Tcp {
-    /// The server whose base URL is `url`, an `http` or `https` URL, with `auth` and `headers`
-    /// sent on every request to it. Nothing is sent until the first request.
-    pub(super) fn connect(url: &str, auth: Auth, headers: HeaderMap) -> Result<Tcp, Error> {
+    /// The server whose base URL is `url`, an `http` or `https` URL, with `auth` sent on every
+    /// request to it. Nothing is sent until the first request.
+    pub(super) fn connect(url: &str, auth: Auth) -> Result<Tcp, Error> {
         let mut base = Url::parse(url).map_err(|e| Error::Client(format!("{url}: {e}")))?;
         if !matches!(base.scheme(), "http" | "https") {
             return Err(Error::Client(format!("not an http or https URL: {base}")));
@@ -59,7 +58,6 @@ impl Tcp {
             http: Arc::new(RwLock::new(http)),
             base,
             credentials: Arc::new(Credentials::new(auth)),
-            headers: Arc::new(RwLock::new(headers)),
         })
     }
 
@@ -74,11 +72,6 @@ impl Tcp {
         Ok(())
     }
 
-    /// Send `headers` with every request from now on, in place of those sent until now.
-    pub(super) fn set_headers(&self, headers: HeaderMap) {
-        *self.headers.write().unwrap_or_else(PoisonError::into_inner) = headers;
-    }
-
     /// `path`, a path under the base, as a URL.
     fn url(&self, path: &str) -> Result<Url, Error> {
         self.base
@@ -86,11 +79,8 @@ impl Tcp {
             .map_err(|e| Error::Client(format!("{path}: {e}")))
     }
 
-    /// The headers sent with every request, `given` over them, and the credentials as
-    /// `Authorization`.
-    async fn headers(&self, given: HeaderMap) -> Result<HeaderMap, Error> {
-        let mut headers = current(&self.headers);
-        headers.extend(given);
+    /// `headers`, a request's, with the credentials as `Authorization`.
+    async fn headers(&self, mut headers: HeaderMap) -> Result<HeaderMap, Error> {
         let authorization = self
             .credentials
             .authorization()
@@ -543,7 +533,6 @@ mod tests {
             http: Arc::new(RwLock::new(http)),
             base,
             credentials: Arc::new(Credentials::new(auth)),
-            headers: Arc::default(),
         }
     }
 
@@ -590,10 +579,10 @@ mod tests {
             key: key.clone(),
             ca: Some(trusted.clone()),
         };
-        let tcp = Tcp::connect(&url, auth, HeaderMap::new()).unwrap();
+        let tcp = Tcp::connect(&url, auth).unwrap();
         assert_eq!(tcp.send(request()).await.unwrap().status(), 204);
         // Without it, the server is not one to show a certificate to.
-        let tcp = Tcp::connect(&url, Auth::mtls(&cert, &key), HeaderMap::new()).unwrap();
+        let tcp = Tcp::connect(&url, Auth::mtls(&cert, &key)).unwrap();
         assert!(matches!(
             tcp.send(request()).await,
             Err(Error::Transport(_))

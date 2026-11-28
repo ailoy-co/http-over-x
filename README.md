@@ -8,7 +8,7 @@ You write one [axum](https://docs.rs/axum) router and one set of client calls. W
 | --- | --- | --- |
 | [In the same process](#in-the-same-process) | nothing to run | `Client::embed(router)` |
 | [A child process](#a-child-process) | `serve_stdio(router, stdin, stdout)` | `Client::spawn(command)` |
-| [At a URL](#at-a-url) | `serve_tcp(router, listener)` | `Client::connect(url, auth, headers)` |
+| [At a URL](#at-a-url) | `serve_tcp(router, listener)` | `Client::connect(url, auth)` |
 
 The chapters below all use this router and this request:
 
@@ -26,7 +26,7 @@ fn router() -> Router {
 ```
 
 ```rust
-let job: Value = client.post("/jobs", &json!({"cmd": ["ls"]})).await?;
+let job: Value = client.post("/jobs", HeaderMap::new(), &json!({"cmd": ["ls"]})).await?;
 ```
 
 ## In the same process
@@ -79,12 +79,12 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
-The client connects to its base URL, with the credentials and headers to send on every request:
+The client connects to its base URL, with the credentials to send on every request:
 
 ```rust
-use http_over_x::{Auth, Client, http::HeaderMap};
+use http_over_x::{Auth, Client};
 
-let client = Client::connect("http://127.0.0.1:8080", Auth::None, HeaderMap::new())?;
+let client = Client::connect("http://127.0.0.1:8080", Auth::None)?;
 ```
 
 An `Auth` is one of:
@@ -109,12 +109,12 @@ Neither `serve_tcp` nor `serve_tls` checks a token or a password. That is the ro
 
 ## Requests
 
-A request is a path under the server's base, with JSON in and JSON out. Any type that `serde` reads or writes works as a body. These calls are the same over all three:
+A request is a path under the server's base, with JSON in and JSON out, and the headers it carries. Any type that `serde` reads or writes works as a body. These calls are the same over all three:
 
 ```rust
-let job: Value = client.post("/jobs", &json!({"cmd": ["ls"]})).await?;
-let job: Value = client.get("/jobs/j1").await?;
-client.delete("/jobs/j1").await?;
+let job: Value = client.post("/jobs", HeaderMap::new(), &json!({"cmd": ["ls"]})).await?;
+let job: Value = client.get("/jobs/j1", HeaderMap::new()).await?;
+client.delete("/jobs/j1", HeaderMap::new()).await?;
 ```
 
 - **Retries.** A `429` or a `503` is sent again after its `Retry-After`, for thirty seconds at most, and only where a second sending is safe.
@@ -156,18 +156,18 @@ The client reads the entries as they come, until the one with an `end` member:
 ```rust
 use futures_util::StreamExt;
 
-let mut log = std::pin::pin!(sse::log::<Value>(&client, "/jobs/j1/events".into(), None));
+let mut log = std::pin::pin!(sse::log::<Value>(&client, "/jobs/j1/events".into(), HeaderMap::new(), None));
 while let Some(entry) = log.next().await {
     let entry = entry?;
     println!("{}: {}", entry.id, entry.entry);
 }
 ```
 
-Entries are any type `serde` reads and writes, an enum of your own in place of `Value`. Over TCP, a log whose connection breaks is read on from after the last entry the client got. The third argument starts a read after a given entry.
+Entries are any type `serde` reads and writes, an enum of your own in place of `Value`. Over TCP, a log whose connection breaks is read on from after the last entry the client got. The fourth argument starts a read after a given entry.
 
 ## WebSockets
 
-A WebSocket is one stream of the HTTP/2 connection, opened with an extended CONNECT (RFC 8441), over TCP and stdio alike. It carries the credentials and headers every request does. The server's route takes any method, since the opening is a `CONNECT`:
+A WebSocket is one stream of the HTTP/2 connection, opened with an extended CONNECT (RFC 8441), over TCP and stdio alike. It carries the headers given, and the credentials every request does. The server's route takes any method, since the opening is a `CONNECT`:
 
 ```rust
 use axum::{extract::ws::WebSocketUpgrade, routing::any};
@@ -185,7 +185,7 @@ let router = Router::new().route("/echo", any(|upgrade: WebSocketUpgrade| async 
 use futures_util::{SinkExt, StreamExt};
 use http_over_x::websocket::Message;
 
-let mut socket = client.websocket("/echo", None).await?;
+let mut socket = client.websocket("/echo", HeaderMap::new(), None).await?;
 socket.send(Message::Binary("hi".into())).await?;
 let echoed = socket.next().await;
 ```

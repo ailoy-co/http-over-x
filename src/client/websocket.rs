@@ -8,7 +8,7 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
-use http::{HeaderValue, Method, Version, header};
+use http::{HeaderMap, HeaderValue, Method, Version, header};
 use hyper_util::rt::TokioIo;
 use tokio_tungstenite::{
     WebSocketStream,
@@ -53,9 +53,14 @@ impl WebSocket {
     pub(super) async fn open(
         client: &Client,
         path: &str,
+        headers: HeaderMap,
         protocol: Option<&str>,
     ) -> Result<WebSocket, Error> {
-        let response = client.send(Self::opening(path, protocol)?).await?;
+        let mut request = Self::opening(path, protocol)?;
+        for (name, value) in &headers {
+            request.headers_mut().insert(name, value.clone());
+        }
+        let response = client.send(request).await?;
         if !response.status().is_success() {
             return Err(refused(response).await);
         }

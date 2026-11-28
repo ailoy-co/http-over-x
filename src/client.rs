@@ -9,11 +9,10 @@ mod transport;
 pub mod websocket;
 
 use std::io;
-use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use http::{HeaderMap, Method, StatusCode, header};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Serialize, de::DeserializeOwned};
@@ -50,83 +49,13 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// after twice the one before; and the least wait, whatever `Retry-After` asks.
 const FIRST_WAIT: Duration = Duration::from_millis(500);
 
-/// The wait `response` asks for, in seconds (`Retry-After`; never a date, from these servers).
-fn retry_after(response: &http::Response<Body>) -> Option<Duration> {
-    let seconds = response.headers().get(http::header::RETRY_AFTER)?;
-    Some(Duration::from_secs(
-        seconds.to_str().ok()?.trim().parse().ok()?,
-    ))
-}
-
-/// What a `429` or a `503` says of the request it answers, as the protocol's Refused for now has
-/// it.
-struct ForNow {
-    /// Whether to send the request again after a wait: a `429` unless it is a `quota` whose
-    /// `reason` is other than `requests`, which frees up only as the caller closes or deletes
-    /// something; a `503` where it is `capacity`, or where the request is `repeatable`.
-    again: bool,
-    /// Whether nothing of the request was done: a `429`, or a `503` that is `capacity`. Any
-    /// other `503` may have come after it was carried out.
-    undone: bool,
-}
-
-/// `response`, a `429` or a `503`, and what it says of a request that is `repeatable` or not
-/// ([`Client::send`]). Its body read, and given back whole.
-async fn for_now(
-    response: http::Response<Body>,
-    repeatable: bool,
-) -> (http::Response<Body>, ForNow) {
-    let status = response.status();
-    let (parts, body) = response.into_parts();
-    let bytes = body
-        .collect()
-        .await
-        .map(|b| b.to_bytes())
-        .unwrap_or_default();
-    let said: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
-    let error = &said["error"];
-    let said = match status {
-        StatusCode::TOO_MANY_REQUESTS => ForNow {
-            again: error["code"] != "quota" || error["reason"] == "requests",
-            undone: true,
-        },
-        _ => {
-            let undone = error["code"] == "capacity";
-            ForNow {
-                again: undone || repeatable,
-                undone,
-            }
-        }
-    };
-    (http::Response::from_parts(parts, full(bytes)), said)
-}
-
-/// `duration` waited out: by the runtime's clock natively, which a test may pause, and by the
-/// browser's timer in one.
-pub(crate) async fn sleep(duration: Duration) {
-    #[cfg(not(target_arch = "wasm32"))]
-    tokio::time::sleep(duration).await;
-    #[cfg(target_arch = "wasm32")]
-    send_wrapper::SendWrapper::new(gloo_timers::future::sleep(duration)).await;
-}
-
 /// A client of one server, over stdio or HTTP: the transport every endpoint's requests go by,
 /// and all they share.
 pub struct Client {
     transport: Transport,
-    /// What every request carries over either transport, each in place of a header of its
-    /// name among those given ([`set_header`](Self::set_header)).
-    own: RwLock<HeaderMap>,
 }
 
 impl Client {
-    fn new(transport: Transport) -> Self {
-        Client {
-            transport,
-            own: RwLock::new(HeaderMap::new()),
-        }
-    }
-
     /// Start `command`, a [`std::process::Command`] or a tokio one, as the server, and talk to
     /// it over its stdin and stdout: whatever `command` set for those two is replaced, and it
     /// runs in a process group of its own, out of reach of the terminal's Ctrl-C. The rest of it
@@ -134,18 +63,17 @@ impl Client {
     /// tokio runtime. Not in a browser.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn spawn(command: impl Into<tokio::process::Command>) -> io::Result<Self> {
-        Transport::spawn(command).map(Self::new)
+        Transport::spawn(command).map(|transport| Client { transport })
     }
 
     /// Reach the server at `url`, its base `http` or `https` URL, sending `auth`, the
-    /// credentials it wants, and `headers`, whatever else it asks of each request, with every
-    /// request. `Authorization` is `auth`'s, over one given as a header, where `auth` is a
-    /// token or a password; a certificate ([`Auth::Mtls`]) leaves the header to `headers`.
-    /// Nothing is sent until the first request. Refused when a token or a password would go in
-    /// the clear, over `http` to any host but this machine; and when a certificate would not be
-    /// shown, over `http` at all, or cannot be read.
-    pub fn connect(url: &str, auth: Auth, headers: HeaderMap) -> Result<Self, Error> {
-        Transport::connect(url, auth, headers).map(Self::new)
+    /// credentials it wants, with every request. `Authorization` is `auth`'s, over one a
+    /// request carries, where `auth` is a token or a password; a certificate ([`Auth::Mtls`])
+    /// leaves the header to the request. Nothing is sent until the first request. Refused when
+    /// a token or a password would go in the clear, over `http` to any host but this machine;
+    /// and when a certificate would not be shown, over `http` at all, or cannot be read.
+    pub fn connect(url: &str, auth: Auth) -> Result<Self, Error> {
+        Transport::connect(url, auth).map(|transport| Client { transport })
     }
 
     /// Serve `service` in this process and talk to it over an in-memory pipe, one HTTP/2
@@ -170,7 +98,9 @@ impl Client {
         let (pipe, server) = tokio::io::duplex(64 * 1024);
         let (input, output) = tokio::io::split(server);
         tokio::spawn(crate::serve_stdio(service, input, output));
-        Self::new(Transport::over(pipe))
+        Client {
+            transport: Transport::over(pipe),
+        }
     }
 
     /// Send `auth` with every request from now on, in place of what was given at
@@ -179,25 +109,6 @@ impl Client {
     /// changes. Refused as at `connect`, the auth unchanged.
     pub fn set_auth(&self, auth: Auth) -> Result<(), Error> {
         self.transport.set_auth(auth)
-    }
-
-    /// Send `headers` with every request from now on, in place of those given at
-    /// [`connect`](Self::connect). A forwarder already open sends them with its next
-    /// connection. Over stdio, where none are sent, nothing changes: a header that goes over
-    /// either transport is [`set_header`](Self::set_header)'s.
-    pub fn set_headers(&self, headers: HeaderMap) {
-        self.transport.set_headers(headers);
-    }
-
-    /// Send the header `name` as `value` with every request from now on, over either
-    /// transport, in place of one of that name among the headers given; with `None`, no
-    /// longer, and the one among those headers goes again where there is one.
-    pub fn set_header(&self, name: HeaderName, value: Option<HeaderValue>) {
-        let mut own = self.own.write().unwrap_or_else(PoisonError::into_inner);
-        match value {
-            Some(value) => own.insert(name, value),
-            None => own.remove(name),
-        };
     }
 
     /// Send `request` to whichever endpoint its URI, a path under the server's base, names. An
@@ -275,31 +186,53 @@ impl Client {
             {
                 return Ok(response);
             }
-            let (response, said) = for_now(response, repeatable).await;
-            let wait = retry_after(&response)
+            // Turned away for now, as the protocol's Refused for now has it: its body read for
+            // why, and given back whole.
+            let (head, body) = response.into_parts();
+            let bytes = body
+                .collect()
+                .await
+                .map(|b| b.to_bytes())
+                .unwrap_or_default();
+            let said: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            let error = &said["error"];
+            // Whether nothing of the request was done: a `429`, or a `503` that is `capacity`.
+            // Any other `503` may have come after it was carried out.
+            let undone = status == StatusCode::TOO_MANY_REQUESTS || error["code"] == "capacity";
+            // Whether to send it again after a wait: a `429` unless it is a `quota` whose
+            // `reason` is other than `requests`, which frees up only as the caller closes or
+            // deletes something; a `503` where it is `capacity`, or where the request is
+            // `repeatable`.
+            let again = match status {
+                StatusCode::TOO_MANY_REQUESTS => {
+                    error["code"] != "quota" || error["reason"] == "requests"
+                }
+                _ => undone || repeatable,
+            };
+            // The wait it asks for, in seconds (`Retry-After`; never a date, from these
+            // servers).
+            let wait = head
+                .headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|seconds| seconds.to_str().ok()?.trim().parse().ok())
+                .map(Duration::from_secs)
                 .unwrap_or(backoff)
                 .clamp(FIRST_WAIT, PATIENCE);
-            if !said.again || started.elapsed() + wait > PATIENCE {
-                return Ok(response);
+            if !again || started.elapsed() + wait > PATIENCE {
+                return Ok(http::Response::from_parts(head, full(bytes)));
             }
-            maybe_done |= !said.undone;
-            sleep(wait).await;
+            maybe_done |= !undone;
+            // By the runtime's clock natively, which a test may pause; by the browser's timer in
+            // one, whose future is not Send, on its one thread.
+            #[cfg(not(target_arch = "wasm32"))]
+            tokio::time::sleep(wait).await;
+            #[cfg(target_arch = "wasm32")]
+            send_wrapper::SendWrapper::new(gloo_timers::future::sleep(wait)).await;
             backoff *= 2;
         }
     }
 
-    async fn send_once(
-        &self,
-        mut request: http::Request<Body>,
-    ) -> Result<http::Response<Body>, Error> {
-        let own = self
-            .own
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        for (name, value) in &own {
-            request.headers_mut().insert(name, value.clone());
-        }
+    async fn send_once(&self, request: http::Request<Body>) -> Result<http::Response<Body>, Error> {
         let response = self.transport.send(request).await?;
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
@@ -312,13 +245,17 @@ impl Client {
     /// subprotocol where there is one: a stream of the one HTTP/2 connection over stdio, or of
     /// one the pool keeps over TCP, opened with an extended CONNECT (RFC 8441), which the
     /// server enables as [`serve_stdio`](crate::serve_stdio) and [`serve_tcp`](crate::serve_tcp)
-    /// do. It carries what every request does, its credentials, headers and
-    /// [`set_header`](Self::set_header)'s, read now. A refusal is answered as
-    /// [`send`](Self::send)'s is, a `401` opened again at once and once with a token a command
-    /// prints anew. Not in a browser.
+    /// do. It carries `headers`, and the credentials every request does, read now. A refusal
+    /// is answered as [`send`](Self::send)'s is, a `401` opened again at once and once with a
+    /// token a command prints anew. Not in a browser.
     #[cfg(not(target_arch = "wasm32"))]
-    pub async fn websocket(&self, path: &str, protocol: Option<&str>) -> Result<WebSocket, Error> {
-        WebSocket::open(self, path, protocol).await
+    pub async fn websocket(
+        &self,
+        path: &str,
+        headers: HeaderMap,
+        protocol: Option<&str>,
+    ) -> Result<WebSocket, Error> {
+        WebSocket::open(self, path, headers, protocol).await
     }
 
     /// Whether a connection that breaks is made anew by the next request: over TCP. Over stdio,
@@ -331,6 +268,116 @@ impl Client {
     /// within five seconds; over HTTP there is nothing to end.
     pub async fn close(self) {
         self.transport.close().await;
+    }
+
+    /// Send `method` to `path` with `headers`, over those it sets, and `body` as JSON, if any,
+    /// and answer the body of a success. A status outside `2xx` is an [`Error::Status`].
+    async fn send_json(
+        &self,
+        method: Method,
+        path: &str,
+        headers: HeaderMap,
+        body: Option<&impl Serialize>,
+    ) -> Result<Bytes, Error> {
+        let mut request = http::Request::builder().method(method).uri(path);
+        let body = match body {
+            Some(body) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                serde_json::to_vec(body).map_err(|e| Error::Client(e.to_string()))?
+            }
+            None => Vec::new(),
+        };
+        let mut request = request
+            .header(header::ACCEPT, "application/json")
+            .body(full(body))
+            .map_err(|e| Error::Client(format!("not a request: {e}")))?;
+        for (name, value) in &headers {
+            request.headers_mut().insert(name, value.clone());
+        }
+        let response = self.send(request).await?;
+        if !response.status().is_success() {
+            return Err(refused(response).await);
+        }
+        response
+            .into_body()
+            .collect()
+            .await
+            .map(|body| body.to_bytes())
+            .map_err(|e| Error::Transport(format!("reading the response: {e}")))
+    }
+
+    /// What `GET path` with `headers` answers.
+    pub async fn get<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        headers: HeaderMap,
+    ) -> Result<T, Error> {
+        read(
+            &self
+                .send_json(Method::GET, path, headers, None::<&()>)
+                .await?,
+        )
+    }
+
+    /// What `POST path` with `headers` and `body` answers.
+    pub async fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        headers: HeaderMap,
+        body: &impl Serialize,
+    ) -> Result<T, Error> {
+        read(
+            &self
+                .send_json(Method::POST, path, headers, Some(body))
+                .await?,
+        )
+    }
+
+    /// `POST path` with `headers` and `body`, answered with nothing.
+    pub async fn post_empty(
+        &self,
+        path: &str,
+        headers: HeaderMap,
+        body: &impl Serialize,
+    ) -> Result<(), Error> {
+        self.send_json(Method::POST, path, headers, Some(body))
+            .await
+            .map(drop)
+    }
+
+    /// What `PUT path` with `headers` and `body` answers.
+    pub async fn put<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        headers: HeaderMap,
+        body: &impl Serialize,
+    ) -> Result<T, Error> {
+        read(
+            &self
+                .send_json(Method::PUT, path, headers, Some(body))
+                .await?,
+        )
+    }
+
+    /// What `PATCH path` with `headers` and `body` answers.
+    pub async fn patch<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        headers: HeaderMap,
+        body: &impl Serialize,
+    ) -> Result<T, Error> {
+        read(
+            &self
+                .send_json(Method::PATCH, path, headers, Some(body))
+                .await?,
+        )
+    }
+
+    /// `DELETE path` with `headers`, answered with nothing.
+    pub async fn delete(&self, path: &str, headers: HeaderMap) -> Result<(), Error> {
+        self.send_json(Method::DELETE, path, headers, None::<&()>)
+            .await
+            .map(drop)
     }
 }
 
@@ -347,86 +394,6 @@ pub async fn json<T: DeserializeOwned>(response: http::Response<Body>) -> Result
         .await
         .map_err(|e| Error::Transport(format!("reading the response: {e}")))?;
     read(&body.to_bytes())
-}
-
-impl Client {
-    /// Send `method` to `path` with `body` as JSON, if any, and answer the body of a success. A
-    /// status outside `2xx` is an [`Error::Status`].
-    async fn send_json(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<&impl Serialize>,
-    ) -> Result<Bytes, Error> {
-        let mut request = http::Request::builder().method(method).uri(path);
-        let body = match body {
-            Some(body) => {
-                request = request.header(header::CONTENT_TYPE, "application/json");
-                serde_json::to_vec(body).map_err(|e| Error::Client(e.to_string()))?
-            }
-            None => Vec::new(),
-        };
-        let request = request
-            .header(header::ACCEPT, "application/json")
-            .body(full(body))
-            .map_err(|e| Error::Client(format!("not a request: {e}")))?;
-        let response = self.send(request).await?;
-        if !response.status().is_success() {
-            return Err(refused(response).await);
-        }
-        response
-            .into_body()
-            .collect()
-            .await
-            .map(|body| body.to_bytes())
-            .map_err(|e| Error::Transport(format!("reading the response: {e}")))
-    }
-
-    /// What `GET path` answers.
-    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
-        read(&self.send_json(Method::GET, path, None::<&()>).await?)
-    }
-
-    /// What `POST path` with `body` answers.
-    pub async fn post<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &impl Serialize,
-    ) -> Result<T, Error> {
-        read(&self.send_json(Method::POST, path, Some(body)).await?)
-    }
-
-    /// `POST path` with `body`, answered with nothing.
-    pub async fn post_empty(&self, path: &str, body: &impl Serialize) -> Result<(), Error> {
-        self.send_json(Method::POST, path, Some(body))
-            .await
-            .map(drop)
-    }
-
-    /// What `PUT path` with `body` answers.
-    pub async fn put<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &impl Serialize,
-    ) -> Result<T, Error> {
-        read(&self.send_json(Method::PUT, path, Some(body)).await?)
-    }
-
-    /// What `PATCH path` with `body` answers.
-    pub async fn patch<T: DeserializeOwned>(
-        &self,
-        path: &str,
-        body: &impl Serialize,
-    ) -> Result<T, Error> {
-        read(&self.send_json(Method::PATCH, path, Some(body)).await?)
-    }
-
-    /// `DELETE path`, answered with nothing.
-    pub async fn delete(&self, path: &str) -> Result<(), Error> {
-        self.send_json(Method::DELETE, path, None::<&()>)
-            .await
-            .map(drop)
-    }
 }
 
 /// What a path segment keeps as it is: the unreserved characters of RFC 3986.
@@ -492,6 +459,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::{Json, Router, routing::get};
+    use http::HeaderValue;
     use http::header::AUTHORIZATION;
 
     use super::*;
@@ -521,8 +489,8 @@ mod tests {
         assert_eq!(segments(".\n./.\t"), ".%0A./.%09");
     }
 
-    /// The bearer token and the headers given at `connect` go with every request, until
-    /// `set_auth`, `set_headers` or `set_header` replaces them.
+    /// The bearer token given at `connect` goes with every request until `set_auth` replaces
+    /// it; a request's own headers go with it alone.
     #[tokio::test]
     async fn auth_and_headers() {
         // Answers whom the bearer token names, `alice` or `bob`: 401 without one, 403 for
@@ -540,39 +508,56 @@ mod tests {
         let url = format!("http://{}/", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await });
 
-        let client = Client::connect(&url, Auth::bearer("alice"), HeaderMap::new()).unwrap();
+        let client = Client::connect(&url, Auth::bearer("alice")).unwrap();
         for _ in 0..2 {
-            assert_eq!(client.get::<String>("/user").await.unwrap(), "alice");
+            assert_eq!(
+                client
+                    .get::<String>("/user", HeaderMap::new())
+                    .await
+                    .unwrap(),
+                "alice"
+            );
         }
         client.set_auth(Auth::bearer("bob")).unwrap();
-        assert_eq!(client.get::<String>("/user").await.unwrap(), "bob");
+        assert_eq!(
+            client
+                .get::<String>("/user", HeaderMap::new())
+                .await
+                .unwrap(),
+            "bob"
+        );
         // The old one is gone with the new, not kept under it.
         client.set_auth(Auth::None).unwrap();
-        let error = client.get::<String>("/user").await.unwrap_err();
+        let error = client
+            .get::<String>("/user", HeaderMap::new())
+            .await
+            .unwrap_err();
         assert_eq!(error.status(), Some(401), "{error:?}");
         client.set_auth(Auth::bearer("carol")).unwrap();
-        let error = client.get::<String>("/user").await.unwrap_err();
+        let error = client
+            .get::<String>("/user", HeaderMap::new())
+            .await
+            .unwrap_err();
         assert_eq!(error.status(), Some(403), "{error:?}");
 
-        // The token in a header of the caller's own, as to a server that reads it from one.
+        // The token in a request's own header, as to a server that reads it from one.
         let alice = HeaderMap::from_iter([(AUTHORIZATION, "Bearer alice".parse().unwrap())]);
         let bob = HeaderMap::from_iter([(AUTHORIZATION, "Bearer bob".parse().unwrap())]);
-        let client = Client::connect(&url, Auth::None, alice).unwrap();
-        assert_eq!(client.get::<String>("/user").await.unwrap(), "alice");
-        // `set_header` overrides the one given, until it is unset.
-        client.set_header(AUTHORIZATION, Some("Bearer bob".parse().unwrap()));
-        assert_eq!(client.get::<String>("/user").await.unwrap(), "bob");
-        client.set_header(AUTHORIZATION, None);
-        assert_eq!(client.get::<String>("/user").await.unwrap(), "alice");
-        client.set_headers(bob.clone());
-        assert_eq!(client.get::<String>("/user").await.unwrap(), "bob");
-        client.set_headers(HeaderMap::new());
-        let error = client.get::<String>("/user").await.unwrap_err();
+        let client = Client::connect(&url, Auth::None).unwrap();
+        assert_eq!(client.get::<String>("/user", alice).await.unwrap(), "alice");
+        assert_eq!(
+            client.get::<String>("/user", bob.clone()).await.unwrap(),
+            "bob"
+        );
+        let error = client
+            .get::<String>("/user", HeaderMap::new())
+            .await
+            .unwrap_err();
         assert_eq!(error.status(), Some(401), "{error:?}");
 
-        // The auth's `Authorization` wins over one given as a header.
-        let client = Client::connect(&url, Auth::bearer("alice"), bob).unwrap();
-        assert_eq!(client.get::<String>("/user").await.unwrap(), "alice");
+        // The auth's `Authorization` wins over one a request carries.
+        let client = Client::connect(&url, Auth::bearer("alice")).unwrap();
+        assert_eq!(client.get::<String>("/user", bob).await.unwrap(), "alice");
     }
 
     #[tokio::test]
@@ -588,19 +573,27 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await });
-        let client =
-            Client::connect(&url, Auth::basic("alice", "secret"), HeaderMap::new()).unwrap();
-        assert_eq!(client.get::<String>("/user").await.unwrap(), "alice");
+        let client = Client::connect(&url, Auth::basic("alice", "secret")).unwrap();
+        assert_eq!(
+            client
+                .get::<String>("/user", HeaderMap::new())
+                .await
+                .unwrap(),
+            "alice"
+        );
 
         client.set_auth(Auth::basic("alice", "guess")).unwrap();
-        let error = client.get::<String>("/user").await.unwrap_err();
+        let error = client
+            .get::<String>("/user", HeaderMap::new())
+            .await
+            .unwrap_err();
         assert!(matches!(error, Error::Status(401, _, _)), "{error:?}");
     }
 
     #[test]
     fn no_credentials_over_plain_http() {
         for auth in [Auth::bearer("t"), Auth::basic("alice", "secret")] {
-            let with = |url| Client::connect(url, auth.clone(), HeaderMap::new());
+            let with = |url| Client::connect(url, auth.clone());
             assert!(with("http://example.com/").is_err());
             for url in [
                 "https://example.com/",
@@ -610,7 +603,7 @@ mod tests {
             ] {
                 assert!(with(url).is_ok(), "{url}");
             }
-            let client = Client::connect("http://example.com/", Auth::None, HeaderMap::new());
+            let client = Client::connect("http://example.com/", Auth::None);
             assert!(client.unwrap().set_auth(auth).is_err());
         }
     }
@@ -618,10 +611,7 @@ mod tests {
     #[test]
     fn connect_rejects_non_http_url() {
         for url in ["not a url", "file:///tmp/x"] {
-            assert!(
-                Client::connect(url, Auth::None, HeaderMap::new()).is_err(),
-                "{url}"
-            );
+            assert!(Client::connect(url, Auth::None).is_err(), "{url}");
         }
     }
 
@@ -632,8 +622,14 @@ mod tests {
         let url = format!("http://{}/", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await });
         for base in [format!("{url}base"), format!("{url}base/")] {
-            let client = Client::connect(&base, Auth::None, HeaderMap::new()).unwrap();
-            assert_eq!(client.get::<String>("/ping").await.unwrap(), "pong");
+            let client = Client::connect(&base, Auth::None).unwrap();
+            assert_eq!(
+                client
+                    .get::<String>("/ping", HeaderMap::new())
+                    .await
+                    .unwrap(),
+                "pong"
+            );
         }
     }
 
@@ -642,9 +638,12 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         drop(listener);
-        let client = Client::connect(&url, Auth::None, HeaderMap::new()).unwrap();
+        let client = Client::connect(&url, Auth::None).unwrap();
         for _ in 0..2 {
-            let error = client.get::<String>("/ping").await.unwrap_err();
+            let error = client
+                .get::<String>("/ping", HeaderMap::new())
+                .await
+                .unwrap_err();
             assert!(matches!(error, Error::Transport(_)), "{error:?}");
         }
     }
@@ -654,7 +653,12 @@ mod tests {
     async fn spawned_server_exits() {
         let client = Client::spawn(tokio::process::Command::new("true")).unwrap();
         for _ in 0..2 {
-            assert!(client.get::<String>("/ping").await.is_err());
+            assert!(
+                client
+                    .get::<String>("/ping", HeaderMap::new())
+                    .await
+                    .is_err()
+            );
         }
         client.close().await;
     }
@@ -681,7 +685,7 @@ mod tests {
             }),
         );
         let error = Client::embed(router)
-            .get::<String>("/slow")
+            .get::<String>("/slow", HeaderMap::new())
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Status(503, _, _)), "{error:?}");
@@ -696,8 +700,16 @@ mod tests {
         let (pipe, server) = tokio::io::duplex(64 * 1024);
         let (input, output) = tokio::io::split(server);
         let served = tokio::spawn(crate::serve_stdio(router, input, output));
-        let client = Client::new(Transport::over(pipe));
-        assert_eq!(client.get::<String>("/ping").await.unwrap(), "pong");
+        let client = Client {
+            transport: Transport::over(pipe),
+        };
+        assert_eq!(
+            client
+                .get::<String>("/ping", HeaderMap::new())
+                .await
+                .unwrap(),
+            "pong"
+        );
         client.close().await;
         served.await.unwrap().unwrap();
     }
@@ -723,7 +735,7 @@ mod tests {
 
         let script = r#"if [ -n "$TOKEN_REFUSED" ]; then echo new; else echo old; fi"#;
         let auth = Auth::command("sh", ["-c", script]);
-        let client = Client::connect(&url, auth, HeaderMap::new()).unwrap();
+        let client = Client::connect(&url, auth).unwrap();
         let request = || http::Request::get("/volumes/").body(full("")).unwrap();
         assert_eq!(client.send(request()).await.unwrap().status(), 204);
         assert_eq!(requests.load(Ordering::Relaxed), 2);
@@ -732,7 +744,7 @@ mod tests {
 
         // A token given is the caller's to replace: refused, the request is not sent again.
         let given = Auth::bearer("old");
-        let client = Client::connect(&url, given, HeaderMap::new()).unwrap();
+        let client = Client::connect(&url, given).unwrap();
         assert_eq!(
             client.send(request()).await.unwrap_err().status(),
             Some(401)

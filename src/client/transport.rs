@@ -10,8 +10,6 @@ mod credentials;
 mod stdio;
 mod tcp;
 
-use http::HeaderMap;
-
 pub use self::credentials::TOKEN_REFUSED;
 #[cfg(not(target_arch = "wasm32"))]
 use self::stdio::Stdio;
@@ -34,9 +32,9 @@ impl Transport {
         Stdio::spawn(command).map(Transport::Stdio)
     }
 
-    /// The server at `url`, sent `auth` and `headers` with every request.
-    pub(super) fn connect(url: &str, auth: Auth, headers: HeaderMap) -> Result<Self, Error> {
-        Tcp::connect(url, auth, headers).map(Transport::Tcp)
+    /// The server at `url`, sent `auth` with every request.
+    pub(super) fn connect(url: &str, auth: Auth) -> Result<Self, Error> {
+        Tcp::connect(url, auth).map(Transport::Tcp)
     }
 
     /// The server at the other end of `io`, as over stdio: one served in this process. Must be
@@ -55,15 +53,6 @@ impl Transport {
             Transport::Tcp(tcp) => tcp.set_auth(auth),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Stdio(_) => Ok(()),
-        }
-    }
-
-    /// Send `headers` from now on. Over stdio, where none are sent, nothing changes.
-    pub(super) fn set_headers(&self, headers: HeaderMap) {
-        match self {
-            Transport::Tcp(tcp) => tcp.set_headers(headers),
-            #[cfg(not(target_arch = "wasm32"))]
-            Transport::Stdio(_) => {}
         }
     }
 
