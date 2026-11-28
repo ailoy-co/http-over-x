@@ -18,27 +18,25 @@ use self::stdio::Stdio;
 use self::tcp::Tcp;
 use crate::{Auth, Body, Error};
 
-/// The server, over one transport, which no one but this module tells apart.
-pub(super) struct Connection(Transport);
-
-/// A transport. In a browser, only TCP.
-enum Transport {
+/// The server, over one transport, which no one but this module tells apart. In a browser,
+/// only TCP.
+pub(super) enum Transport {
     Tcp(Tcp),
     #[cfg(not(target_arch = "wasm32"))]
     Stdio(Stdio),
 }
 
-impl Connection {
+impl Transport {
     /// The server `command` starts, over its stdin and stdout. Must be called inside a tokio
     /// runtime.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn spawn(command: impl Into<tokio::process::Command>) -> std::io::Result<Self> {
-        Stdio::spawn(command).map(|stdio| Connection(Transport::Stdio(stdio)))
+        Stdio::spawn(command).map(Transport::Stdio)
     }
 
     /// The server at `url`, sent `auth` and `headers` with every request.
     pub(super) fn connect(url: &str, auth: Auth, headers: HeaderMap) -> Result<Self, Error> {
-        Tcp::connect(url, auth, headers).map(|tcp| Connection(Transport::Tcp(tcp)))
+        Tcp::connect(url, auth, headers).map(Transport::Tcp)
     }
 
     /// The server at the other end of `io`, as over stdio: one served in this process. Must be
@@ -48,12 +46,12 @@ impl Connection {
     where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
     {
-        Connection(Transport::Stdio(Stdio::over(io, None)))
+        Transport::Stdio(Stdio::over(io, None))
     }
 
     /// Send `auth` from now on. Over stdio, where none is sent, nothing changes.
     pub(super) fn set_auth(&self, auth: Auth) -> Result<(), Error> {
-        match &self.0 {
+        match self {
             Transport::Tcp(tcp) => tcp.set_auth(auth),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Stdio(_) => Ok(()),
@@ -62,7 +60,7 @@ impl Connection {
 
     /// Send `headers` from now on. Over stdio, where none are sent, nothing changes.
     pub(super) fn set_headers(&self, headers: HeaderMap) {
-        match &self.0 {
+        match self {
             Transport::Tcp(tcp) => tcp.set_headers(headers),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Stdio(_) => {}
@@ -75,7 +73,7 @@ impl Connection {
         &self,
         request: http::Request<Body>,
     ) -> Result<http::Response<Body>, Error> {
-        match &self.0 {
+        match self {
             Transport::Tcp(tcp) => tcp.send(request).await,
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Stdio(stdio) => stdio.send(request).await,
@@ -85,12 +83,12 @@ impl Connection {
     /// Whether a connection that breaks is made anew by the next request: over TCP. Over stdio,
     /// the one connection is the server's process, and gone with it.
     pub(super) fn reconnects(&self) -> bool {
-        matches!(self.0, Transport::Tcp(_))
+        matches!(self, Transport::Tcp(_))
     }
 
     /// Whether a token refused is printed anew: a [`Token::Command`](crate::Token::Command)'s.
     pub(super) fn renews(&self) -> bool {
-        match &self.0 {
+        match self {
             Transport::Tcp(tcp) => tcp.credentials.renews(),
             #[cfg(not(target_arch = "wasm32"))]
             Transport::Stdio(_) => false,
@@ -101,7 +99,7 @@ impl Connection {
     /// five seconds. Over TCP there is nothing to end.
     pub(super) async fn close(self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Transport::Stdio(stdio) = self.0 {
+        if let Transport::Stdio(stdio) = self {
             stdio.close().await;
         }
     }

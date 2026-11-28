@@ -33,7 +33,7 @@ pub(super) type Http = native::Pool;
 pub(super) type Http = reqwest::Client;
 
 /// The server at a base URL. Nothing to close: the server keeps nothing between requests.
-pub(super) struct Tcp {
+pub(in crate::client) struct Tcp {
     /// Made anew when a certificate is given or taken away ([`Auth::Mtls`]): its connections
     /// are opened with one.
     pub(super) http: Shared<Http>,

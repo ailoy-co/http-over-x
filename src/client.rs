@@ -1,10 +1,10 @@
-//! The client's end, in layers: the [`connection`] to the server, over one transport, which
+//! The client's end, in layers: the [`transport`] to the server, TCP or stdio, which
 //! sends a request and answers its response; [`Client::send`] over it, what every request
 //! carries and how a refusal is answered, over either; and the protocols on that, each built on
 //! `send` alone: JSON resources ([`Client::get`] and the like), a job's log
 //! ([`sse::log`](crate::sse::log)) and a [`websocket`].
 
-mod connection;
+mod transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod websocket;
 
@@ -25,8 +25,8 @@ use tokio::time::Instant;
 #[cfg(target_arch = "wasm32")]
 use web_time::Instant;
 
-use self::connection::Connection;
-pub use self::connection::TOKEN_REFUSED;
+pub use self::transport::TOKEN_REFUSED;
+use self::transport::Transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub use self::websocket::WebSocket;
 use crate::{Auth, Error, error::refused};
@@ -110,19 +110,19 @@ pub(crate) async fn sleep(duration: Duration) {
     send_wrapper::SendWrapper::new(gloo_timers::future::sleep(duration)).await;
 }
 
-/// A client of one server, over stdio or HTTP: the connection every endpoint's requests go by,
+/// A client of one server, over stdio or HTTP: the transport every endpoint's requests go by,
 /// and all they share.
 pub struct Client {
-    connection: Connection,
+    transport: Transport,
     /// What every request carries over either transport, each in place of a header of its
     /// name among those given ([`set_header`](Self::set_header)).
     own: RwLock<HeaderMap>,
 }
 
 impl Client {
-    fn new(connection: Connection) -> Self {
+    fn new(transport: Transport) -> Self {
         Client {
-            connection,
+            transport,
             own: RwLock::new(HeaderMap::new()),
         }
     }
@@ -134,7 +134,7 @@ impl Client {
     /// tokio runtime. Not in a browser.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn spawn(command: impl Into<tokio::process::Command>) -> io::Result<Self> {
-        Connection::spawn(command).map(Self::new)
+        Transport::spawn(command).map(Self::new)
     }
 
     /// Reach the server at `url`, its base `http` or `https` URL, sending `auth`, the
@@ -145,7 +145,7 @@ impl Client {
     /// the clear, over `http` to any host but this machine; and when a certificate would not be
     /// shown, over `http` at all, or cannot be read.
     pub fn connect(url: &str, auth: Auth, headers: HeaderMap) -> Result<Self, Error> {
-        Connection::connect(url, auth, headers).map(Self::new)
+        Transport::connect(url, auth, headers).map(Self::new)
     }
 
     /// Serve `service` in this process and talk to it over an in-memory pipe, one HTTP/2
@@ -170,7 +170,7 @@ impl Client {
         let (pipe, server) = tokio::io::duplex(64 * 1024);
         let (input, output) = tokio::io::split(server);
         tokio::spawn(crate::serve_stdio(service, input, output));
-        Self::new(Connection::over(pipe))
+        Self::new(Transport::over(pipe))
     }
 
     /// Send `auth` with every request from now on, in place of what was given at
@@ -178,7 +178,7 @@ impl Client {
     /// already open sends it with its next connection. Over stdio, where none is sent, nothing
     /// changes. Refused as at `connect`, the auth unchanged.
     pub fn set_auth(&self, auth: Auth) -> Result<(), Error> {
-        self.connection.set_auth(auth)
+        self.transport.set_auth(auth)
     }
 
     /// Send `headers` with every request from now on, in place of those given at
@@ -186,7 +186,7 @@ impl Client {
     /// connection. Over stdio, where none are sent, nothing changes: a header that goes over
     /// either transport is [`set_header`](Self::set_header)'s.
     pub fn set_headers(&self, headers: HeaderMap) {
-        self.connection.set_headers(headers);
+        self.transport.set_headers(headers);
     }
 
     /// Send the header `name` as `value` with every request from now on, over either
@@ -256,7 +256,7 @@ impl Client {
             *request.extensions_mut() = parts.extensions.clone();
             let response = match self.send_once(request).await {
                 Err(refused)
-                    if refused.status() == Some(401) && !renewed && self.connection.renews() =>
+                    if refused.status() == Some(401) && !renewed && self.transport.renews() =>
                 {
                     renewed = true;
                     continue;
@@ -300,7 +300,7 @@ impl Client {
         for (name, value) in &own {
             request.headers_mut().insert(name, value.clone());
         }
-        let response = self.connection.send(request).await?;
+        let response = self.transport.send(request).await?;
         let status = response.status();
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             return Err(refused(response).await);
@@ -324,13 +324,13 @@ impl Client {
     /// Whether a connection that breaks is made anew by the next request: over TCP. Over stdio,
     /// the one connection is the server's process, and gone with it.
     pub fn reconnects(&self) -> bool {
-        self.connection.reconnects()
+        self.transport.reconnects()
     }
 
     /// End the session. Over stdio, close the server's stdin and kill it if it has not exited
     /// within five seconds; over HTTP there is nothing to end.
     pub async fn close(self) {
-        self.connection.close().await;
+        self.transport.close().await;
     }
 }
 
@@ -696,7 +696,7 @@ mod tests {
         let (pipe, server) = tokio::io::duplex(64 * 1024);
         let (input, output) = tokio::io::split(server);
         let served = tokio::spawn(crate::serve_stdio(router, input, output));
-        let client = Client::new(Connection::over(pipe));
+        let client = Client::new(Transport::over(pipe));
         assert_eq!(client.get::<String>("/ping").await.unwrap(), "pong");
         client.close().await;
         served.await.unwrap().unwrap();

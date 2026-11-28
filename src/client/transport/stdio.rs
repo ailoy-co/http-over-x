@@ -23,7 +23,7 @@ use crate::{Body, Error};
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 /// One HTTP/2 connection to the server, and the server, which dropping kills.
-pub(super) struct Stdio {
+pub(in crate::client) struct Stdio {
     /// The connection, once its handshake is done, or why it failed.
     sender: Shared<BoxFuture<'static, Result<SendRequest<Body>, String>>>,
     /// Drives the connection; ending it closes the server's stdin.
