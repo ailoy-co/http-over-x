@@ -307,7 +307,10 @@ mod tests {
         let cert = file("alice.pem", &alice.cert);
         let key = file("alice.key", &alice.key);
         let tcp = trusting(&url, Auth::mtls(&cert, &key), &ca.0);
-        assert_eq!(tcp.send(request()).await.unwrap().status(), 204);
+        let response = tcp.send(request()).await.unwrap();
+        assert_eq!(response.status(), 204);
+        // HTTP/2, as the two agree on as TLS opens.
+        assert_eq!(response.version(), http::Version::HTTP_2);
 
         // The server's authority given as a file, as a caller gives it.
         let auth = Auth::Mtls {
