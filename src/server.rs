@@ -40,6 +40,7 @@ where
 {
     let io = TokioIo::new(tokio::io::join(input, output));
     let served = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+        .enable_connect_protocol()
         .serve_connection(io, TowerToHyperService::new(service))
         .await;
     match served {
@@ -239,7 +240,9 @@ where
             let Ok(io) = opening.await else {
                 return;
             };
-            let _ = auto::Builder::new(TokioExecutor::new())
+            let mut builder = auto::Builder::new(TokioExecutor::new());
+            builder.http2().enable_connect_protocol();
+            let _ = builder
                 .serve_connection_with_upgrades(TokioIo::new(io), service)
                 .await;
         });

@@ -17,8 +17,7 @@ use tokio::{
     task::JoinHandle,
 };
 
-use super::Body;
-use crate::Error;
+use crate::{Body, Error};
 
 /// How long a server whose stdin is closed has to exit before it is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(5);

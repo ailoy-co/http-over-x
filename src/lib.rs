@@ -22,6 +22,9 @@
 //! - **Authentication**: over TCP, as an [`Auth`] has it: `Authorization: Bearer <token>`, a
 //!   command's token printed anew when it runs out or is refused; `Authorization: Basic`; or
 //!   the client's certificate, in mutual TLS. Over stdio, none.
+//! - **HTTP/2** over either transport: agreed on as TLS opens over `https`, and spoken from the
+//!   first byte over `http` and stdio. A WebSocket ([`websocket`]) is one stream of it, opened
+//!   with an extended CONNECT (RFC 8441), which the server's end enables.
 //! - **Events**: a job's log is a `text/event-stream` at `{job}/events`, each entry numbered by
 //!   its `id` and the last one carrying an `end` member, read from after `Last-Event-ID`
 //!   ([`sse`]). `GET {job}` answers whether it is `running` still.
@@ -54,6 +57,8 @@ pub use args::{described_type, from_body};
 pub use auth::{Auth, Token};
 #[cfg(feature = "client")]
 pub use client::{Body, Client, TOKEN_REFUSED, full, json, resolved, segment, segments};
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
+pub use client::{WebSocket, websocket};
 #[cfg(feature = "client")]
 pub use error::{Error, Members, refused};
 #[cfg(feature = "tls")]

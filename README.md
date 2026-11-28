@@ -165,12 +165,40 @@ while let Some(entry) = log.next().await {
 
 Entries are any type `serde` reads and writes, an enum of your own in place of `Value`. Over TCP, a log whose connection breaks is read on from after the last entry the client got. The third argument starts a read after a given entry.
 
+## WebSockets
+
+A WebSocket is one stream of the HTTP/2 connection, opened with an extended CONNECT (RFC 8441), over TCP and stdio alike. It carries the credentials and headers every request does. The server's route takes any method, since the opening is a `CONNECT`:
+
+```rust
+use axum::{extract::ws::WebSocketUpgrade, routing::any};
+
+let router = Router::new().route("/echo", any(|upgrade: WebSocketUpgrade| async move {
+    upgrade.on_upgrade(|mut socket| async move {
+        while let Some(Ok(message)) = socket.recv().await {
+            let _ = socket.send(message).await;
+        }
+    })
+}));
+```
+
+```rust
+use futures_util::{SinkExt, StreamExt};
+use http_over_x::websocket::Message;
+
+let mut socket = client.websocket("/echo", None).await?;
+socket.send(Message::Binary("hi".into())).await?;
+let echoed = socket.next().await;
+```
+
+`serve_stdio`, `serve_tcp` and `serve_tls` enable extended CONNECT. Another server has to, as `axum::serve` does. Not in a browser yet.
+
 ## The protocol
 
 The two ends share a few conventions, and a server on this crate follows them:
 
 | | |
 | --- | --- |
+| HTTP | HTTP/2, over TCP and stdio alike: agreed on as TLS opens over `https`, and spoken from the first byte (prior knowledge) over `http` and stdio. |
 | Bodies | JSON, in and out. |
 | Refusals | The status, with `{"error": {"code": "...", "message": "..."}}`. Other members of `error` reach the client as they are. |
 | Refused for now | `429` and `503`, with `Retry-After` in seconds. A `429` whose `code` is `quota` with a `reason` other than `requests` is not sent again. A `503` whose `code` is `capacity` says nothing of the request was done. |

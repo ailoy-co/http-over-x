@@ -1,22 +1,21 @@
-//! The client's end of HTTP over TCP: the server at a base URL, each endpoint a path under it.
+//! The client's end of HTTP over TCP: the server at a base URL, each endpoint a path under it,
+//! over HTTP/2 alone: agreed on as TLS opens over `https`, and spoken from the first byte over
+//! `http`. Natively over hyper, its connections pooled, through the proxy the environment names
+//! (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`); in a browser, through its fetch.
 
 use std::net::IpAddr;
-#[cfg(not(target_arch = "wasm32"))]
-use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 
-use http::{HeaderMap, header};
+use base64::Engine as _;
+use http::{HeaderMap, HeaderValue, header};
 use http_body_util::BodyExt;
-use reqwest::{RequestBuilder, Url};
+use url::Url;
 
-use super::{
-    Body,
-    credentials::{Authorization, Credentials},
-};
-use crate::{Auth, Error};
+use super::credentials::{Authorization, Credentials};
+use crate::{Auth, Body, Error};
 
 /// What is sent with every request, read as each is sent, so that a change reaches the next
-/// one: a forwarder opened before keeps a hold on it too.
+/// one: a WebSocket opened later sends it too.
 pub(super) type Shared<T> = Arc<RwLock<T>>;
 
 /// What `shared` holds, as sent now.
@@ -27,11 +26,17 @@ pub(super) fn current<T: Clone>(shared: &Shared<T>) -> T {
         .clone()
 }
 
+/// What requests are sent by: hyper's pool natively, the browser's fetch in one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type Http = native::Pool;
+#[cfg(target_arch = "wasm32")]
+pub(super) type Http = reqwest::Client;
+
 /// The server at a base URL. Nothing to close: the server keeps nothing between requests.
 pub(super) struct Tcp {
     /// Made anew when a certificate is given or taken away ([`Auth::Mtls`]): its connections
     /// are opened with one.
-    pub(super) http: Shared<reqwest::Client>,
+    pub(super) http: Shared<Http>,
     /// Ends in `/`, so a path joins under it.
     pub(super) base: Url,
     pub(super) credentials: Arc<Credentials>,
@@ -74,41 +79,73 @@ impl Tcp {
         *self.headers.write().unwrap_or_else(PoisonError::into_inner) = headers;
     }
 
-    /// Send `request`, whose URI is a path under the base.
-    pub(super) async fn send(
-        &self,
-        request: http::Request<Body>,
-    ) -> Result<http::Response<Body>, Error> {
-        let (parts, body) = request.into_parts();
-        let url = self
-            .base
-            .join(parts.uri.to_string().trim_start_matches('/'))
-            .map_err(|e| Error::Client(format!("{}: {e}", parts.uri)))?;
-        // The request's own headers win over the ones sent with every request.
+    /// `path`, a path under the base, as a URL.
+    fn url(&self, path: &str) -> Result<Url, Error> {
+        self.base
+            .join(path.trim_start_matches('/'))
+            .map_err(|e| Error::Client(format!("{path}: {e}")))
+    }
+
+    /// The headers sent with every request, `given` over them, and the credentials as
+    /// `Authorization`.
+    async fn headers(&self, given: HeaderMap) -> Result<HeaderMap, Error> {
         let mut headers = current(&self.headers);
-        headers.extend(parts.headers);
-        // A browser's fetch takes a body whole.
-        #[cfg(target_arch = "wasm32")]
-        let body = body
-            .collect()
-            .await
-            .map_err(|e| Error::Transport(e.to_string()))?
-            .to_bytes();
-        #[cfg(not(target_arch = "wasm32"))]
-        let body = reqwest::Body::wrap(body);
-        let request = current(&self.http)
-            .request(parts.method, url)
-            .body(body);
+        headers.extend(given);
         let authorization = self
             .credentials
             .authorization()
             .await
             .map_err(Error::Client)?;
-        let sent = authorized(request, headers, authorization).send();
+        authorized(&mut headers, authorization)?;
+        Ok(headers)
+    }
+
+    /// Send `request`, whose URI is a path under the base.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) async fn send(
+        &self,
+        request: http::Request<Body>,
+    ) -> Result<http::Response<Body>, Error> {
+        let (parts, body) = request.into_parts();
+        let url = self.url(&parts.uri.to_string())?;
+        let mut request = http::Request::new(body);
+        *request.method_mut() = parts.method;
+        *request.uri_mut() = native::uri(&url)?;
+        *request.version_mut() = parts.version;
+        *request.headers_mut() = self.headers(parts.headers).await?;
+        *request.extensions_mut() = parts.extensions;
+        let response = current(&self.http)
+            .request(request)
+            .await
+            .map_err(|e| Error::Transport(native::chain(&e)))?;
+        if response.status() == http::StatusCode::UNAUTHORIZED {
+            self.credentials.refused();
+        }
+        Ok(response.map(|body| body.map_err(std::io::Error::other).boxed()))
+    }
+
+    /// Send `request`, whose URI is a path under the base.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) async fn send(
+        &self,
+        request: http::Request<Body>,
+    ) -> Result<http::Response<Body>, Error> {
+        let (parts, body) = request.into_parts();
+        let url = self.url(&parts.uri.to_string())?;
+        let headers = self.headers(parts.headers).await?;
+        // A browser's fetch takes a body whole.
+        let body = body
+            .collect()
+            .await
+            .map_err(|e| Error::Transport(e.to_string()))?
+            .to_bytes();
+        let sent = current(&self.http)
+            .request(parts.method, url)
+            .headers(headers)
+            .body(body)
+            .send();
         // A browser's fetch is not Send, and there is one thread for it.
-        #[cfg(target_arch = "wasm32")]
-        let sent = send_wrapper::SendWrapper::new(sent);
-        let response = sent
+        let response = send_wrapper::SendWrapper::new(sent)
             .await
             .map_err(|e| Error::Transport(format!("{e:#}")))?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -116,13 +153,6 @@ impl Tcp {
         }
         Ok(answered(response))
     }
-}
-
-/// `response`, as either transport's.
-#[cfg(not(target_arch = "wasm32"))]
-fn answered(response: reqwest::Response) -> http::Response<Body> {
-    let response: http::Response<reqwest::Body> = response.into();
-    response.map(|body| body.map_err(std::io::Error::other).boxed())
 }
 
 /// `response`, as either transport's: its body read as it comes, on the one thread a browser's
@@ -143,73 +173,60 @@ fn answered(response: reqwest::Response) -> http::Response<Body> {
         .expect("a valid response")
 }
 
-/// `request` with `headers`, and `authorization` as its `Authorization` in place of any among
-/// them.
+/// `headers` with `authorization` as their `Authorization`, in place of any among them.
 pub(super) fn authorized(
-    request: RequestBuilder,
-    mut headers: HeaderMap,
+    headers: &mut HeaderMap,
     authorization: Option<Authorization>,
-) -> RequestBuilder {
-    if authorization.is_some() {
-        headers.remove(header::AUTHORIZATION);
-    }
-    let request = request.headers(headers);
-    match authorization {
-        None => request,
-        Some(Authorization::Bearer(token)) => request.bearer_auth(token),
+) -> Result<(), Error> {
+    let value = match authorization {
+        None => return Ok(()),
+        Some(Authorization::Bearer(token)) => format!("Bearer {token}"),
         Some(Authorization::Basic { username, password }) => {
-            request.basic_auth(username, Some(password))
+            let pair =
+                base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+            format!("Basic {pair}")
         }
-    }
+    };
+    // Not shown in the error: it is a secret.
+    let mut value = HeaderValue::from_str(&value)
+        .map_err(|_| Error::Client("the credentials are not a header's value".into()))?;
+    value.set_sensitive(true);
+    headers.insert(header::AUTHORIZATION, value);
+    Ok(())
 }
 
 /// What requests to `base` with `auth` are sent by: its connections opened with the
 /// certificate of an [`Auth::Mtls`], read now. Refused where `auth` cannot go to `base`
 /// ([`not_in_the_clear`]), or its certificate cannot be read.
-fn http(base: &Url, auth: &Auth) -> Result<reqwest::Client, Error> {
-    builder(base, auth)?
-        .build()
-        .map_err(|e| Error::Client(format!("{e:#}")))
-}
-
-/// [`http`], yet to be built.
 #[cfg(not(target_arch = "wasm32"))]
-fn builder(base: &Url, auth: &Auth) -> Result<reqwest::ClientBuilder, Error> {
+fn http(base: &Url, auth: &Auth) -> Result<Http, Error> {
     not_in_the_clear(base, auth)?;
-    let Auth::Mtls { cert, key, ca } = auth else {
-        return Ok(reqwest::Client::builder());
+    let (identity, ca) = match auth {
+        Auth::Mtls { cert, key, ca } => (
+            Some(native::identity(cert, key)?),
+            ca.as_deref().map(native::certificates).transpose()?,
+        ),
+        _ => (None, None),
     };
-    let read = |path: &Path| {
-        std::fs::read(path).map_err(|e| Error::Client(format!("{}: {e}", path.display())))
-    };
-    let mut pem = read(cert)?;
-    if key != cert {
-        pem.push(b'\n');
-        pem.extend(read(key)?);
+    let provider = native::provider();
+    let verifier = match ca {
+        None => rustls_platform_verifier::Verifier::new(provider.clone()),
+        Some(authorities) => {
+            rustls_platform_verifier::Verifier::new_with_extra_roots(authorities, provider.clone())
+        }
     }
-    let unusable = |e: reqwest::Error| {
-        Error::Client(format!(
-            "no certificate and its key, in PEM, in {} and {}: {e:#}",
-            cert.display(),
-            key.display()
-        ))
-    };
-    let identity = reqwest::Identity::from_pem(&pem).map_err(unusable)?;
-    let builder = reqwest::Client::builder().identity(identity);
-    let Some(ca) = ca else {
-        return Ok(builder);
-    };
-    let authorities = reqwest::Certificate::from_pem_bundle(&read(ca)?)
-        .ok()
-        .filter(|authorities| !authorities.is_empty())
-        .ok_or_else(|| Error::Client(format!("no certificate, in PEM, in {}", ca.display())))?;
-    Ok(builder.tls_certs_merge(authorities))
+    .map_err(|e| Error::Client(format!("this host's certificate authorities: {e}")))?;
+    Ok(native::pool(native::tls(
+        provider,
+        Arc::new(verifier),
+        identity,
+    )?))
 }
 
-/// [`http`], yet to be built: in a browser, which shows a certificate of its own choosing and
-/// runs no command, a token or a password alone.
+/// What requests to `base` with `auth` are sent by: in a browser, which shows a certificate of
+/// its own choosing and runs no command, a token or a password alone.
 #[cfg(target_arch = "wasm32")]
-fn builder(base: &Url, auth: &Auth) -> Result<reqwest::ClientBuilder, Error> {
+fn http(base: &Url, auth: &Auth) -> Result<Http, Error> {
     not_in_the_clear(base, auth)?;
     match auth {
         Auth::Mtls { .. } => Err(Error::Client(
@@ -220,7 +237,9 @@ fn builder(base: &Url, auth: &Auth) -> Result<reqwest::ClientBuilder, Error> {
         } => Err(Error::Client(format!(
             "{program} is not run for a token in a browser: give the token"
         ))),
-        _ => Ok(reqwest::Client::builder()),
+        _ => reqwest::Client::builder()
+            .build()
+            .map_err(|e| Error::Client(format!("{e:#}"))),
     }
 }
 
@@ -251,6 +270,199 @@ fn not_in_the_clear(base: &Url, auth: &Auth) -> Result<(), Error> {
     Ok(())
 }
 
+/// HTTP/2 over hyper: the pool, TLS, and the proxy a connection goes through.
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use std::{error::Error as StdError, future::Future, path::Path, pin::Pin, sync::Arc};
+
+    use http::Uri;
+    use hyper_util::{
+        client::{
+            legacy::{
+                Client,
+                connect::{HttpConnector, proxy::Tunnel},
+            },
+            proxy::matcher::Matcher,
+        },
+        rt::{TokioExecutor, TokioIo},
+    };
+    use rustls::{
+        ClientConfig,
+        client::danger::ServerCertVerifier,
+        crypto::CryptoProvider,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    };
+    use tokio::net::TcpStream;
+    use tower_service::Service;
+    use url::Url;
+
+    use super::Body;
+    use crate::Error;
+
+    /// The connections requests go by, kept open and shared, each one HTTP/2.
+    pub(crate) type Pool = Client<hyper_rustls::HttpsConnector<Proxied>, Body>;
+
+    /// The crypto TLS is opened with: the one a server of this crate's serves with.
+    pub(super) fn provider() -> Arc<CryptoProvider> {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    }
+
+    /// A pool whose connections over `https` open TLS as `tls` has it.
+    pub(super) fn pool(tls: ClientConfig) -> Pool {
+        let connector = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_or_http()
+            .enable_http2()
+            .wrap_connector(Proxied::from_env());
+        Client::builder(TokioExecutor::new())
+            .http2_only(true)
+            .build(connector)
+    }
+
+    /// What TLS is opened with: the server's certificate checked by `verifier`, and the
+    /// client's own shown where there is one.
+    pub(super) fn tls(
+        provider: Arc<CryptoProvider>,
+        verifier: Arc<dyn ServerCertVerifier>,
+        identity: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    ) -> Result<ClientConfig, Error> {
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| Error::Client(e.to_string()))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier);
+        match identity {
+            None => Ok(builder.with_no_client_auth()),
+            Some((chain, key)) => builder
+                .with_client_auth_cert(chain, key)
+                .map_err(|e| Error::Client(format!("the client's certificate: {e}"))),
+        }
+    }
+
+    fn read(path: &Path) -> Result<Vec<u8>, Error> {
+        std::fs::read(path).map_err(|e| Error::Client(format!("{}: {e}", path.display())))
+    }
+
+    /// The certificate in PEM at `cert`, with the chain that leads to it, and its private key
+    /// at `key`, which may be the file `cert` is.
+    pub(super) fn identity(
+        cert: &Path,
+        key: &Path,
+    ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), Error> {
+        let mut pem = read(cert)?;
+        if key != cert {
+            pem.push(b'\n');
+            pem.extend(read(key)?);
+        }
+        let unusable = |why: &dyn std::fmt::Display| {
+            Error::Client(format!(
+                "no certificate and its key, in PEM, in {} and {}: {why}",
+                cert.display(),
+                key.display()
+            ))
+        };
+        let chain = CertificateDer::pem_slice_iter(&pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| unusable(&e))?;
+        if chain.is_empty() {
+            return Err(unusable(&"no certificate"));
+        }
+        let key = PrivateKeyDer::from_pem_slice(&pem).map_err(|e| unusable(&e))?;
+        Ok((chain, key))
+    }
+
+    /// The certificates in PEM at `path`, at least one.
+    pub(super) fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, Error> {
+        CertificateDer::pem_slice_iter(&read(path)?)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()
+            .filter(|found| !found.is_empty())
+            .ok_or_else(|| Error::Client(format!("no certificate, in PEM, in {}", path.display())))
+    }
+
+    /// `url` as the URI a request is sent to.
+    pub(super) fn uri(url: &Url) -> Result<Uri, Error> {
+        url.as_str()
+            .parse()
+            .map_err(|e| Error::Client(format!("{url}: {e}")))
+    }
+
+    /// `error` with each error that caused it, as `a: b: c`.
+    pub(super) fn chain(error: &dyn StdError) -> String {
+        let mut said = error.to_string();
+        let mut source = error.source();
+        while let Some(error) = source {
+            said.push_str(": ");
+            said.push_str(&error.to_string());
+            source = error.source();
+        }
+        said
+    }
+
+    /// A connection to where a request goes: straight there, or through a CONNECT tunnel of
+    /// the `http` proxy the environment names for it.
+    #[derive(Clone)]
+    pub(crate) struct Proxied {
+        direct: HttpConnector,
+        proxies: Arc<Matcher>,
+    }
+
+    impl Proxied {
+        fn from_env() -> Proxied {
+            let mut direct = HttpConnector::new();
+            // TLS goes over it, to `https` too.
+            direct.enforce_http(false);
+            direct.set_nodelay(true);
+            Proxied {
+                direct,
+                proxies: Arc::new(Matcher::from_env()),
+            }
+        }
+    }
+
+    type BoxError = Box<dyn StdError + Send + Sync>;
+
+    impl Service<Uri> for Proxied {
+        type Response = TokioIo<TcpStream>;
+        type Error = BoxError;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, BoxError>> + Send>>;
+
+        fn poll_ready(
+            &mut self,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), BoxError>> {
+            self.direct.poll_ready(cx).map_err(Into::into)
+        }
+
+        fn call(&mut self, dst: Uri) -> Self::Future {
+            let mut direct = self.direct.clone();
+            let Some(proxy) = self.proxies.intercept(&dst) else {
+                return Box::pin(async move { direct.call(dst).await.map_err(Into::into) });
+            };
+            Box::pin(async move {
+                if proxy.uri().scheme_str() != Some("http") {
+                    return Err(format!("the proxy {} is not an http one", proxy.uri()).into());
+                }
+                // The tunnel's port is `https`'s unless `dst` names one.
+                let port = dst
+                    .port_u16()
+                    .unwrap_or(if dst.scheme_str() == Some("https") {
+                        443
+                    } else {
+                        80
+                    });
+                let host = dst.host().ok_or("no host to connect to")?;
+                let to: Uri = format!("http://{host}:{port}").parse()?;
+                let mut tunnel = Tunnel::new(proxy.uri().clone(), direct);
+                if let Some(auth) = proxy.basic_auth() {
+                    tunnel = tunnel.with_auth(auth.clone());
+                }
+                tunnel.call(to).await.map_err(Into::into)
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,12 +473,8 @@ mod tests {
             let name = header::HeaderName::from_bytes(name.as_bytes()).unwrap();
             given.append(name, value.parse().unwrap());
         }
-        let request = reqwest::Client::new().get("http://127.0.0.1:9/");
-        authorized(request, given, authorization)
-            .build()
-            .unwrap()
-            .headers()
-            .clone()
+        authorized(&mut given, authorization).unwrap();
+        given
     }
 
     #[test]
@@ -317,12 +525,20 @@ mod tests {
     /// server certificates `ca` signed.
     fn trusting(url: &str, auth: Auth, ca: &rcgen::Certificate) -> Tcp {
         let base = Url::parse(url).unwrap();
-        let ca = reqwest::Certificate::from_pem(ca.pem().as_bytes()).unwrap();
-        let http = builder(&base, &auth)
-            .unwrap()
-            .tls_certs_only([ca])
-            .build()
-            .unwrap();
+        let identity = match &auth {
+            Auth::Mtls { cert, key, .. } => Some(native::identity(cert, key).unwrap()),
+            _ => None,
+        };
+        let mut authorities = rustls::RootCertStore::empty();
+        authorities.add(ca.der().clone()).unwrap();
+        let provider = native::provider();
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            authorities.into(),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
+        let http = native::pool(native::tls(provider, verifier, identity).unwrap());
         Tcp {
             http: Arc::new(RwLock::new(http)),
             base,

@@ -1,10 +1,12 @@
-//! The client's end: the server's endpoints over either transport, which only opening and
-//! closing tell apart. It knows no endpoint's protocol; each is built on [`Client::send`].
+//! The client's end, in layers: the [`connection`] to the server, over one transport, which
+//! sends a request and answers its response; [`Client::send`] over it, what every request
+//! carries and how a refusal is answered, over either; and the protocols on that, each built on
+//! `send` alone: JSON resources ([`Client::get`] and the like), a job's log
+//! ([`sse::log`](crate::sse::log)) and a [`websocket`].
 
-mod credentials;
+mod connection;
 #[cfg(not(target_arch = "wasm32"))]
-mod stdio;
-mod tcp;
+pub mod websocket;
 
 use std::io;
 use std::sync::{PoisonError, RwLock};
@@ -23,10 +25,10 @@ use tokio::time::Instant;
 #[cfg(target_arch = "wasm32")]
 use web_time::Instant;
 
-pub use self::credentials::TOKEN_REFUSED;
+use self::connection::Connection;
+pub use self::connection::TOKEN_REFUSED;
 #[cfg(not(target_arch = "wasm32"))]
-use self::stdio::Stdio;
-use self::tcp::Tcp;
+pub use self::websocket::WebSocket;
 use crate::{Auth, Error, error::refused};
 
 /// A request's or a response's body, as either transport carries it.
@@ -108,25 +110,6 @@ pub(crate) async fn sleep(duration: Duration) {
     send_wrapper::SendWrapper::new(gloo_timers::future::sleep(duration)).await;
 }
 
-/// How a client reaches the server's endpoints. In a browser, only over HTTP.
-enum Connection {
-    Tcp(Tcp),
-    #[cfg(not(target_arch = "wasm32"))]
-    Stdio(Stdio),
-}
-
-impl Connection {
-    /// Send `request`, whose URI is a path under the server's base. An `Err` says why no
-    /// response came.
-    async fn send(&self, request: http::Request<Body>) -> Result<http::Response<Body>, Error> {
-        match self {
-            Connection::Tcp(tcp) => tcp.send(request).await,
-            #[cfg(not(target_arch = "wasm32"))]
-            Connection::Stdio(stdio) => stdio.send(request).await,
-        }
-    }
-}
-
 /// A client of one server, over stdio or HTTP: the connection every endpoint's requests go by,
 /// and all they share.
 pub struct Client {
@@ -151,7 +134,7 @@ impl Client {
     /// tokio runtime. Not in a browser.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn spawn(command: impl Into<tokio::process::Command>) -> io::Result<Self> {
-        Stdio::spawn(command).map(|stdio| Self::new(Connection::Stdio(stdio)))
+        Connection::spawn(command).map(Self::new)
     }
 
     /// Reach the server at `url`, its base `http` or `https` URL, sending `auth`, the
@@ -162,7 +145,7 @@ impl Client {
     /// the clear, over `http` to any host but this machine; and when a certificate would not be
     /// shown, over `http` at all, or cannot be read.
     pub fn connect(url: &str, auth: Auth, headers: HeaderMap) -> Result<Self, Error> {
-        Tcp::connect(url, auth, headers).map(|tcp| Self::new(Connection::Tcp(tcp)))
+        Connection::connect(url, auth, headers).map(Self::new)
     }
 
     /// Serve `service` in this process and talk to it over an in-memory pipe, one HTTP/2
@@ -187,7 +170,7 @@ impl Client {
         let (pipe, server) = tokio::io::duplex(64 * 1024);
         let (input, output) = tokio::io::split(server);
         tokio::spawn(crate::serve_stdio(service, input, output));
-        Self::new(Connection::Stdio(Stdio::over(pipe, None)))
+        Self::new(Connection::over(pipe))
     }
 
     /// Send `auth` with every request from now on, in place of what was given at
@@ -195,11 +178,7 @@ impl Client {
     /// already open sends it with its next connection. Over stdio, where none is sent, nothing
     /// changes. Refused as at `connect`, the auth unchanged.
     pub fn set_auth(&self, auth: Auth) -> Result<(), Error> {
-        match &self.connection {
-            Connection::Tcp(tcp) => tcp.set_auth(auth),
-            #[cfg(not(target_arch = "wasm32"))]
-            Connection::Stdio(_) => Ok(()),
-        }
+        self.connection.set_auth(auth)
     }
 
     /// Send `headers` with every request from now on, in place of those given at
@@ -207,11 +186,7 @@ impl Client {
     /// connection. Over stdio, where none are sent, nothing changes: a header that goes over
     /// either transport is [`set_header`](Self::set_header)'s.
     pub fn set_headers(&self, headers: HeaderMap) {
-        match &self.connection {
-            Connection::Tcp(tcp) => tcp.set_headers(headers),
-            #[cfg(not(target_arch = "wasm32"))]
-            Connection::Stdio(_) => {}
-        }
+        self.connection.set_headers(headers);
     }
 
     /// Send the header `name` as `value` with every request from now on, over either
@@ -278,8 +253,11 @@ impl Client {
             *request.uri_mut() = parts.uri.clone();
             *request.version_mut() = parts.version;
             *request.headers_mut() = parts.headers.clone();
+            *request.extensions_mut() = parts.extensions.clone();
             let response = match self.send_once(request).await {
-                Err(refused) if refused.status() == Some(401) && !renewed && self.renews() => {
+                Err(refused)
+                    if refused.status() == Some(401) && !renewed && self.connection.renews() =>
+                {
                     renewed = true;
                     continue;
                 }
@@ -330,28 +308,29 @@ impl Client {
         Ok(response)
     }
 
+    /// Open a WebSocket to `path`, a path under the server's base, offering `protocol` as its
+    /// subprotocol where there is one: a stream of the one HTTP/2 connection over stdio, or of
+    /// one the pool keeps over TCP, opened with an extended CONNECT (RFC 8441), which the
+    /// server enables as [`serve_stdio`](crate::serve_stdio) and [`serve_tcp`](crate::serve_tcp)
+    /// do. It carries what every request does, its credentials, headers and
+    /// [`set_header`](Self::set_header)'s, read now. A refusal is answered as
+    /// [`send`](Self::send)'s is, a `401` opened again at once and once with a token a command
+    /// prints anew. Not in a browser.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn websocket(&self, path: &str, protocol: Option<&str>) -> Result<WebSocket, Error> {
+        WebSocket::open(self, path, protocol).await
+    }
+
     /// Whether a connection that breaks is made anew by the next request: over TCP. Over stdio,
     /// the one connection is the server's process, and gone with it.
     pub fn reconnects(&self) -> bool {
-        matches!(self.connection, Connection::Tcp(_))
-    }
-
-    /// Whether a token refused is printed anew: a [`Token::Command`](crate::Token::Command)'s.
-    fn renews(&self) -> bool {
-        match &self.connection {
-            Connection::Tcp(tcp) => tcp.credentials.renews(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Connection::Stdio(_) => false,
-        }
+        self.connection.reconnects()
     }
 
     /// End the session. Over stdio, close the server's stdin and kill it if it has not exited
     /// within five seconds; over HTTP there is nothing to end.
     pub async fn close(self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Connection::Stdio(stdio) = self.connection {
-            stdio.close().await;
-        }
+        self.connection.close().await;
     }
 }
 
@@ -717,7 +696,7 @@ mod tests {
         let (pipe, server) = tokio::io::duplex(64 * 1024);
         let (input, output) = tokio::io::split(server);
         let served = tokio::spawn(crate::serve_stdio(router, input, output));
-        let client = Client::new(Connection::Stdio(Stdio::over(pipe, None)));
+        let client = Client::new(Connection::over(pipe));
         assert_eq!(client.get::<String>("/ping").await.unwrap(), "pong");
         client.close().await;
         served.await.unwrap().unwrap();

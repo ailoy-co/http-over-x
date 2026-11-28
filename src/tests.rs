@@ -557,3 +557,106 @@ async fn log_resumes_after_early_end(#[values(Tcp, Stdio)] over: Over) {
         ]
     );
 }
+
+/// A WebSocket carries messages both ways as one stream of the HTTP/2 connection, with the
+/// subprotocol offered and the headers every request carries; the server closing it ends its
+/// stream.
+#[rstest]
+#[tokio::test]
+async fn websocket(#[values(Tcp, Stdio)] over: Over) {
+    use axum::extract::ws::{Message as Ws, WebSocketUpgrade};
+    use futures_util::SinkExt as _;
+
+    use crate::websocket::{Close, Message};
+
+    let echo = |upgrade: WebSocketUpgrade, headers: HeaderMap| async move {
+        let project = headers["x-project"].to_str().unwrap().to_owned();
+        upgrade
+            .protocols(["tcp"])
+            .on_upgrade(|mut socket| async move {
+                let protocol = socket.protocol().map(|p| p.to_str().unwrap().to_owned());
+                let said = format!("{project} {}", protocol.unwrap_or_default());
+                socket.send(Ws::Text(said.into())).await.unwrap();
+                while let Some(Ok(Ws::Binary(bytes))) = socket.recv().await {
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    socket.send(Ws::Binary(bytes)).await.unwrap();
+                }
+                let close = axum::extract::ws::CloseFrame {
+                    code: 1000,
+                    reason: "done".into(),
+                };
+                let _ = socket.send(Ws::Close(Some(close))).await;
+            })
+    };
+    // An extended CONNECT is a CONNECT, not a GET.
+    let client = over.client(Router::new().route("/echo", any(echo))).await;
+    client.set_header(
+        HeaderName::from_static("x-project"),
+        Some(HeaderValue::from_static("p")),
+    );
+
+    let mut socket = client.websocket("/echo", Some("tcp")).await.unwrap();
+    let said = socket.next().await.unwrap().unwrap();
+    assert_eq!(said, Message::Text("p tcp".into()));
+    socket.send(Message::Binary("hi".into())).await.unwrap();
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        Message::Binary("hi".into())
+    );
+    socket.send(Message::Binary("".into())).await.unwrap();
+    let close = Close {
+        code: 1000,
+        reason: "done".into(),
+    };
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        Message::Close(Some(close))
+    );
+    let after = socket.next().await;
+    assert!(after.is_none(), "{after:?}");
+
+    // Two at once, on the one connection.
+    let mut first = client.websocket("/echo", None).await.unwrap();
+    let mut second = client.websocket("/echo", None).await.unwrap();
+    for socket in [&mut first, &mut second] {
+        assert_eq!(
+            socket.next().await.unwrap().unwrap(),
+            Message::Text("p ".into())
+        );
+    }
+    second.send(Message::Binary("2".into())).await.unwrap();
+    first.send(Message::Binary("1".into())).await.unwrap();
+    assert_eq!(
+        first.next().await.unwrap().unwrap(),
+        Message::Binary("1".into())
+    );
+    assert_eq!(
+        second.next().await.unwrap().unwrap(),
+        Message::Binary("2".into())
+    );
+}
+
+/// A WebSocket the server refuses is the refusal, with its status and code, as a request's.
+#[rstest]
+#[tokio::test]
+async fn websocket_refused(#[values(Tcp, Stdio)] over: Over) {
+    let refuse = || async {
+        let body = json!({"error": {"code": "not_found", "message": "no such port"}});
+        (StatusCode::NOT_FOUND, Json(body))
+    };
+    let router = Router::new()
+        .route("/gone", any(refuse))
+        .route("/401", any(|| async { StatusCode::UNAUTHORIZED }));
+    let client = over.client(router).await;
+    let Err(refused) = client.websocket("/gone", None).await else {
+        panic!("opened");
+    };
+    assert_eq!(refused.status(), Some(404));
+    assert_eq!(refused.code(), Some("not_found"));
+    let Err(refused) = client.websocket("/401", None).await else {
+        panic!("opened");
+    };
+    assert_eq!(refused.status(), Some(401));
+}
