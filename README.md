@@ -192,6 +192,109 @@ let echoed = socket.next().await;
 
 `serve_stdio`, `serve_tcp` and `serve_tls` enable extended CONNECT. Another server has to, as `axum::serve` does. Not in a browser yet.
 
+## Files (WebDAV)
+
+A server serves files under a path over WebDAV, and a client reads and writes them. Both ends are the `webdav` feature.
+
+The server implements `webdav::Filesystem` over wherever its files are. Here, a directory on disk:
+
+```rust
+use std::{io, path::PathBuf};
+
+use bytes::Bytes;
+use http_over_x::webdav::{Entry, Filesystem, Meta};
+use tokio::{fs, io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt}};
+
+struct Disk(PathBuf);
+
+fn meta(m: std::fs::Metadata) -> Meta {
+    Meta { is_dir: m.is_dir(), size: m.len(), modified: m.modified().ok(), etag: None }
+}
+
+impl Filesystem for Disk {
+    async fn stat(&self, path: &str) -> io::Result<Meta> {
+        Ok(meta(fs::metadata(self.0.join(path)).await?))
+    }
+    async fn read_dir(&self, path: &str) -> io::Result<Vec<Entry>> {
+        let mut dir = fs::read_dir(self.0.join(path)).await?;
+        let mut entries = Vec::new();
+        while let Some(entry) = dir.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            entries.push(Entry { name, meta: meta(entry.metadata().await?) });
+        }
+        Ok(entries)
+    }
+    async fn read(&self, path: &str, offset: u64, len: u64) -> io::Result<Bytes> {
+        let mut file = fs::File::open(self.0.join(path)).await?;
+        file.seek(io::SeekFrom::Start(offset)).await?;
+        let mut read = Vec::new();
+        file.take(len).read_to_end(&mut read).await?;
+        Ok(read.into())
+    }
+    async fn create(&self, path: &str) -> io::Result<()> {
+        fs::File::create(self.0.join(path)).await.map(drop)
+    }
+    async fn write(&self, path: &str, offset: u64, data: Bytes) -> io::Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).open(self.0.join(path)).await?;
+        file.seek(io::SeekFrom::Start(offset)).await?;
+        file.write_all(&data).await
+    }
+    async fn create_dir(&self, path: &str) -> io::Result<()> {
+        fs::create_dir(self.0.join(path)).await
+    }
+    async fn remove_file(&self, path: &str) -> io::Result<()> {
+        fs::remove_file(self.0.join(path)).await
+    }
+    async fn remove_dir(&self, path: &str) -> io::Result<()> {
+        fs::remove_dir(self.0.join(path)).await
+    }
+    async fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+        fs::rename(self.0.join(from), self.0.join(to)).await
+    }
+    async fn copy(&self, from: &str, to: &str) -> io::Result<()> {
+        fs::copy(self.0.join(from), self.0.join(to)).await.map(drop)
+    }
+}
+```
+
+A path is relative to the files' root, `/`-separated, and the root is `""`. A failure is an `io::Error`, whose kind is answered as WebDAV does: `NotFound` is a `404`, `AlreadyExists` a `405` or `412`, `PermissionDenied` a `403`, and so on.
+
+Each request under the files' path goes to `webdav::serve`, with the path and the filesystem:
+
+```rust
+use axum::{extract::Request, routing::any};
+use http_over_x::webdav;
+
+async fn files(request: Request) -> impl IntoResponse {
+    webdav::serve("/files", Disk("/srv/files".into()), request).await
+}
+
+let router = Router::new().route("/files", any(files)).route("/files/{*path}", any(files));
+```
+
+`serve` does the rest:
+
+- A `PUT` lands whole. It is written beside its path under a hidden name and renamed over the path once all of it has arrived, or removed if it does not.
+- A write with `If-Match` or `If-None-Match` is checked again as it lands, so of two that named one file only one lands. Where more than one server writes the files, `Filesystem::write_lock` holds them for the check.
+- A path with `.` or `..`, or outside the files' path, is refused before the filesystem sees it, and so is a `DELETE` or `MOVE` of the root.
+- A `PATCH`, or a `PUT` with `Content-Range`, is refused: a file is written whole. A directory is listed with `PROPFIND`, not `GET`.
+
+The client asks for the files at the same path, with the headers to send on each request:
+
+```rust
+let files = client.webdav("/files", HeaderMap::new());
+files.create_dir_all("notes/2026").await?;
+files.write("notes/2026/a.txt", "hello", None).await?;
+let text = files.read_text("notes/2026/a.txt").await?;
+let entries = files.read_dir("notes").await?;
+
+// Only over the file read: refused with a `412` if another write landed first.
+let etag = files.stat("notes/2026/a.txt").await?.etag;
+files.write("notes/2026/a.txt", "hello again", etag.as_deref()).await?;
+```
+
+`stat`, `exists`, `is_file`, `is_dir`, `read`, `remove`, `rename` and `copy` are the rest.
+
 ## The protocol
 
 The two ends share a few conventions, and a server on this crate follows them:
@@ -204,6 +307,7 @@ The two ends share a few conventions, and a server on this crate follows them:
 | Refused for now | `429` and `503`, with `Retry-After` in seconds. A `429` whose `code` is `quota` with a `reason` other than `requests` is not sent again. A `503` whose `code` is `capacity` says nothing of the request was done. |
 | Authentication | Over TCP, `Authorization: Bearer <token>`, `Authorization: Basic <credentials>`, or the client's certificate in mutual TLS. Over stdio, none: the client started the server. |
 | Logs | A `text/event-stream` at `{job}/events`. Each entry has an `id`, counted from `1`, and the last has an `end` member. A reader sends `Last-Event-ID` to read on. `GET {job}` answers whether the job is `running`. |
+| Files | WebDAV (RFC 4918) class 1 under a path, each file written whole by `PUT`. |
 
 ## Status
 
