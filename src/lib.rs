@@ -28,9 +28,13 @@
 //! - **Events**: a job's log is a `text/event-stream` at `{job}/events`, each entry numbered by
 //!   its `id` and the last one carrying an `end` member, read from after `Last-Event-ID`
 //!   ([`sse`]). `GET {job}` answers whether it is `running` still.
+//! - **Files**: a server's files under a path, over WebDAV ([`webdav`]): the server implements
+//!   `webdav::Filesystem` and hands each request to `webdav::serve`; a client asks for them
+//!   through `Client::webdav`.
 //!
 //! [`Auth`], [`Token`] and [`sse::LogEntry`] are always built; the client's end is the `client` feature,
-//! on by default, the server's end the `server` feature, and its TLS the `tls` feature.
+//! on by default, the server's end the `server` feature, and its TLS the `tls` feature. The
+//! files over WebDAV are the `webdav` feature, at either end.
 //!
 //! In a browser (`wasm32-unknown-unknown`), the client reaches a server by
 //! [`Client::connect`] alone, through the browser's fetch, with a token given or a password:
@@ -48,6 +52,8 @@ mod server;
 pub mod sse;
 #[cfg(all(test, feature = "server"))]
 mod tests;
+#[cfg(feature = "webdav")]
+pub mod webdav;
 
 /// The `http` crate, whose requests, responses and headers this crate's API is written in.
 #[cfg(any(feature = "client", feature = "server"))]

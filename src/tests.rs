@@ -22,7 +22,9 @@ use rstest::rstest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{Auth, Client, Error, full, segments, serve_tcp, sse};
+use bytes::Bytes;
+
+use crate::{Auth, Client, Error, full, segments, serve_tcp, sse, webdav};
 
 /// A transport a test's router is served over, and its client asks over.
 #[derive(Clone, Copy)]
@@ -716,4 +718,344 @@ async fn websocket_refused(#[values(Tcp, Stdio)] over: Over) {
         panic!("opened");
     };
     assert_eq!(refused.status(), Some(401));
+}
+
+/// Files kept in memory, served over WebDAV: each file's tag is the write that made it.
+#[derive(Clone, Default)]
+struct Memory(Arc<Mutex<Nodes>>);
+
+#[derive(Default)]
+struct Nodes {
+    /// Every file and directory but the root, by path.
+    nodes: std::collections::BTreeMap<String, Node>,
+    writes: u64,
+}
+
+enum Node {
+    Dir,
+    File { data: Vec<u8>, write: u64 },
+}
+
+impl Nodes {
+    fn meta(&self, path: &str) -> std::io::Result<webdav::Meta> {
+        let (is_dir, size, etag) = match self.nodes.get(path) {
+            _ if path.is_empty() => (true, 0, None),
+            Some(Node::Dir) => (true, 0, None),
+            Some(Node::File { data, write }) => (false, data.len(), Some(format!("\"{write}\""))),
+            None => return Err(std::io::ErrorKind::NotFound.into()),
+        };
+        Ok(webdav::Meta {
+            is_dir,
+            size: size as u64,
+            modified: None,
+            etag,
+        })
+    }
+
+    /// That the directory `path` would go in is there.
+    fn parent_of(&self, path: &str) -> std::io::Result<()> {
+        let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        match self.meta(parent)?.is_dir {
+            true => Ok(()),
+            false => Err(std::io::ErrorKind::NotADirectory.into()),
+        }
+    }
+
+    /// The paths of `path` and all under it.
+    fn under(&self, path: &str) -> Vec<String> {
+        let inside = format!("{path}/");
+        let keys = self.nodes.keys();
+        keys.filter(|key| *key == path || key.starts_with(&inside))
+            .cloned()
+            .collect()
+    }
+}
+
+impl webdav::Filesystem for Memory {
+    async fn stat(&self, path: &str) -> std::io::Result<webdav::Meta> {
+        self.0.lock().unwrap().meta(path)
+    }
+
+    async fn read_dir(&self, path: &str) -> std::io::Result<Vec<webdav::Entry>> {
+        let nodes = self.0.lock().unwrap();
+        if !nodes.meta(path)?.is_dir {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        let prefix = match path {
+            "" => String::new(),
+            dir => format!("{dir}/"),
+        };
+        let names = nodes.nodes.keys().filter_map(|key| {
+            let name = key.strip_prefix(&prefix)?;
+            (!name.contains('/')).then(|| (name.to_owned(), key))
+        });
+        Ok(names
+            .map(|(name, key)| webdav::Entry {
+                name,
+                meta: nodes.meta(key).unwrap(),
+            })
+            .collect())
+    }
+
+    async fn read(&self, path: &str, offset: u64, len: u64) -> std::io::Result<Bytes> {
+        match self.0.lock().unwrap().nodes.get(path) {
+            Some(Node::File { data, .. }) => {
+                let start = (offset as usize).min(data.len());
+                let end = start.saturating_add(len as usize).min(data.len());
+                Ok(Bytes::copy_from_slice(&data[start..end]))
+            }
+            Some(Node::Dir) => Err(std::io::ErrorKind::IsADirectory.into()),
+            None => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+
+    async fn create(&self, path: &str) -> std::io::Result<()> {
+        let mut nodes = self.0.lock().unwrap();
+        nodes.parent_of(path)?;
+        nodes.writes += 1;
+        let write = nodes.writes;
+        let file = Node::File {
+            data: Vec::new(),
+            write,
+        };
+        nodes.nodes.insert(path.to_owned(), file);
+        Ok(())
+    }
+
+    async fn write(&self, path: &str, offset: u64, written: Bytes) -> std::io::Result<()> {
+        let mut nodes = self.0.lock().unwrap();
+        nodes.writes += 1;
+        let writes = nodes.writes;
+        let Some(Node::File { data, write }) = nodes.nodes.get_mut(path) else {
+            return Err(std::io::ErrorKind::NotFound.into());
+        };
+        let end = offset as usize + written.len();
+        data.resize(data.len().max(end), 0);
+        data[offset as usize..end].copy_from_slice(&written);
+        *write = writes;
+        Ok(())
+    }
+
+    async fn create_dir(&self, path: &str) -> std::io::Result<()> {
+        let mut nodes = self.0.lock().unwrap();
+        nodes.parent_of(path)?;
+        if nodes.meta(path).is_ok() {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        nodes.nodes.insert(path.to_owned(), Node::Dir);
+        Ok(())
+    }
+
+    async fn remove_file(&self, path: &str) -> std::io::Result<()> {
+        match self.0.lock().unwrap().nodes.remove(path) {
+            Some(_) => Ok(()),
+            None => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+
+    async fn remove_dir(&self, path: &str) -> std::io::Result<()> {
+        let mut nodes = self.0.lock().unwrap();
+        if nodes.under(path).len() > 1 {
+            return Err(std::io::ErrorKind::DirectoryNotEmpty.into());
+        }
+        match nodes.nodes.remove(path) {
+            Some(_) => Ok(()),
+            None => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    }
+
+    async fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        let mut nodes = self.0.lock().unwrap();
+        nodes.meta(from)?;
+        nodes.parent_of(to)?;
+        for key in nodes.under(from) {
+            let node = nodes.nodes.remove(&key).unwrap();
+            nodes
+                .nodes
+                .insert(format!("{to}{}", &key[from.len()..]), node);
+        }
+        Ok(())
+    }
+
+    async fn copy(&self, from: &str, to: &str) -> std::io::Result<()> {
+        let mut nodes = self.0.lock().unwrap();
+        nodes.parent_of(to)?;
+        let Some(Node::File { data, .. }) = nodes.nodes.get(from) else {
+            return Err(std::io::ErrorKind::NotFound.into());
+        };
+        let data = data.clone();
+        nodes.writes += 1;
+        let write = nodes.writes;
+        nodes
+            .nodes
+            .insert(to.to_owned(), Node::File { data, write });
+        Ok(())
+    }
+}
+
+/// A client of `files`, served over WebDAV under `/files` by `over`.
+async fn webdav_client(over: Over, files: Memory) -> Client {
+    let serve = move |request: axum::extract::Request| {
+        let files = files.clone();
+        async move { webdav::serve("/files", files, request).await }
+    };
+    // Every path, so one outside the files reaches `serve` too, which refuses it.
+    over.client(Router::new().fallback(serve)).await
+}
+
+/// What a client asks of the files a server serves, from writing and reading one to moving a
+/// directory of them, and what a server leaves of a write: the file whole, and nothing beside.
+#[rstest]
+#[tokio::test]
+async fn webdav_files(#[values(Tcp, Stdio)] over: Over) {
+    let memory = Memory::default();
+    let client = webdav_client(over, memory.clone()).await;
+    let files = client.webdav("/files", HeaderMap::new());
+
+    files.write("a b.txt", "hello", None).await.unwrap();
+    assert_eq!(files.read_text("a b.txt").await.unwrap(), "hello");
+    assert_eq!(files.read("a b.txt", 1, Some(3)).await.unwrap(), "ell");
+    assert_eq!(files.read("a b.txt", 2, None).await.unwrap(), "llo");
+    let meta = files.stat("a b.txt").await.unwrap();
+    assert_eq!((meta.is_dir, meta.size), (false, 5));
+    assert!(files.is_file("a b.txt").await.unwrap());
+    assert!(!files.exists("none").await.unwrap());
+
+    // A body of many pieces lands whole.
+    let big: Bytes = (0..(600u32 << 10))
+        .map(|i| i as u8)
+        .collect::<Vec<_>>()
+        .into();
+    files.write("big", big.clone(), None).await.unwrap();
+    assert_eq!(files.read("big", 0, None).await.unwrap(), big);
+
+    files.create_dir_all("x/y/z").await.unwrap();
+    files.create_dir_all("x/y").await.unwrap();
+    assert!(files.is_dir("x/y/z").await.unwrap());
+    files.copy("a b.txt", "x/y/copy", false).await.unwrap();
+    files.rename("x", "moved", false).await.unwrap();
+    assert_eq!(files.read_text("moved/y/copy").await.unwrap(), "hello");
+    let mut names: Vec<_> = files.read_dir("").await.unwrap();
+    names.sort_by(|a, b| a.name.cmp(&b.name));
+    let names: Vec<_> = names
+        .iter()
+        .map(|e| (e.name.as_str(), e.meta.is_dir))
+        .collect();
+    assert_eq!(names, [("a b.txt", false), ("big", false), ("moved", true)]);
+
+    // Something there already is not moved over unless asked.
+    let refused = files.rename("big", "a b.txt", false).await.unwrap_err();
+    assert_eq!(refused.status(), Some(412), "{refused}");
+    files.rename("big", "a b.txt", true).await.unwrap();
+    assert_eq!(files.stat("a b.txt").await.unwrap().size, big.len() as u64);
+
+    files.remove("moved", false).await.unwrap();
+    assert!(!files.exists("moved").await.unwrap());
+    files.remove("moved", true).await.unwrap();
+    let refused = files.remove("moved", false).await.unwrap_err();
+    assert_eq!(refused.status(), Some(404), "{refused}");
+
+    // Under a directory that is not there: refused before the body is read, nothing left.
+    let refused = files.write("no/file", "x", None).await.unwrap_err();
+    assert_eq!(refused.status(), Some(409), "{refused}");
+    let left: Vec<_> = memory.0.lock().unwrap().nodes.keys().cloned().collect();
+    assert_eq!(left, ["a b.txt"]);
+
+    // The root is the server's, removed through what serves it.
+    let root = client.webdav("/files/", HeaderMap::new());
+    let refused = root.remove("", false).await.unwrap_err();
+    assert_eq!(refused.status(), Some(403), "{refused}");
+    assert_eq!(refused.code(), Some("forbidden"));
+}
+
+/// A write with `If-Match` goes only over the file it names, and `serve` refuses what would
+/// write part of a file or list a directory by `GET`.
+#[rstest]
+#[tokio::test]
+async fn webdav_refusals(#[values(Tcp, Stdio)] over: Over) {
+    let client = webdav_client(over, Memory::default()).await;
+    let files = client.webdav("/files", HeaderMap::new());
+
+    files.write("a", "one", None).await.unwrap();
+    let read = files.stat("a").await.unwrap().etag.unwrap();
+    files.write("a", "two", Some(&read)).await.unwrap();
+    let refused = files.write("a", "three", Some(&read)).await.unwrap_err();
+    assert_eq!(refused.status(), Some(412), "{refused}");
+    assert_eq!(files.read_text("a").await.unwrap(), "two");
+    let now = files.stat("a").await.unwrap().etag.unwrap();
+    files.write("a", "three", Some(&now)).await.unwrap();
+
+    let send = |method: &str, path: &str, header: Option<(&str, &str)>| {
+        let mut request = http::Request::builder().method(method).uri(path);
+        if let Some((name, value)) = header {
+            request = request.header(name, value);
+        }
+        let body = if method == "GET" { "" } else { "x" };
+        client.send(request.body(full(body)).unwrap())
+    };
+    let patch = send("PATCH", "/files/a", None).await.unwrap();
+    assert_eq!(patch.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let allow = patch.headers()["allow"].to_str().unwrap();
+    assert!(allow.contains("PUT") && !allow.contains("PATCH"), "{allow}");
+    let ranged = send("PUT", "/files/a", Some(("content-range", "bytes 0-0/5")));
+    assert_eq!(ranged.await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let listed = send("GET", "/files/", None).await.unwrap();
+    assert_eq!(listed.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let outside = send("GET", "/filesx", None).await.unwrap();
+    assert_eq!(outside.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(files.read_text("a").await.unwrap(), "three");
+}
+
+/// Two writes with `If-Match` of one file, both checked before their bodies arrive: the first
+/// to arrive whole lands, and the other is refused as it would land, leaving the file as the
+/// first wrote it.
+#[rstest]
+#[tokio::test]
+async fn webdav_conditional_race(#[values(Tcp, Stdio)] over: Over) {
+    use http_body_util::{BodyExt, StreamBody};
+
+    let memory = Memory::default();
+    let client = webdav_client(over, memory.clone()).await;
+    let files = client.webdav("/files", HeaderMap::new());
+    files.write("a", "one", None).await.unwrap();
+    let read = files.stat("a").await.unwrap().etag.unwrap();
+
+    // The slow one: its body sent a piece at a time, of a length not known, so it is not
+    // gathered by the client first.
+    let (pieces, rest) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+    let body = futures_util::stream::unfold(rest, |mut rest| async move {
+        let piece = rest.recv().await?;
+        Some((Ok(http_body::Frame::data(piece)), rest))
+    });
+    let request = http::Request::put("/files/a")
+        .header("if-match", &read)
+        .body(BodyExt::boxed(StreamBody::new(body)))
+        .unwrap();
+    let slow = tokio::spawn({
+        let client = Arc::new(client);
+        let sent = Arc::clone(&client);
+        async move { (sent.send(request).await, client) }
+    });
+    pieces.send(Bytes::from("sl")).unwrap();
+    // Checked, and opened beside the file.
+    let saving = || {
+        let nodes = memory.0.lock().unwrap();
+        nodes.nodes.keys().any(|key| key.ends_with(".saving"))
+    };
+    while !saving() {
+        tokio::task::yield_now().await;
+    }
+
+    let fast = webdav_client(over, memory.clone()).await;
+    let fast = fast.webdav("/files", HeaderMap::new());
+    fast.write("a", "fast", Some(&read)).await.unwrap();
+    pieces.send(Bytes::from("ow")).unwrap();
+    drop(pieces);
+    let (answered, _client) = slow.await.unwrap();
+    let refused = crate::error::refused(answered.unwrap()).await;
+    assert_eq!(refused.status(), Some(412), "{refused}");
+    assert_eq!(refused.code(), Some("precondition_failed"));
+    assert_eq!(fast.read_text("a").await.unwrap(), "fast");
+    let left: Vec<_> = memory.0.lock().unwrap().nodes.keys().cloned().collect();
+    assert_eq!(left, ["a"]);
 }

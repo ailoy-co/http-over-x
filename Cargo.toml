@@ -15,9 +15,11 @@ base64 = { version = "0.22", optional = true }
 bytes = { version = "1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 http = { version = "1", optional = true }
+httpdate = { version = "1", optional = true }
 http-body = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 percent-encoding = { version = "2", optional = true }
+roxmltree = { version = "0.21", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
 serde_path_to_error = { version = "0.1", optional = true }
@@ -26,6 +28,7 @@ tokio = { version = "1", features = ["sync"], optional = true }
 url = { version = "2", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dav-server = { version = "0.12", default-features = false, optional = true }
 hyper = { version = "1", optional = true }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
@@ -44,7 +47,7 @@ web-time = { version = "1", optional = true }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio", "ws"] }
-http-over-x = { path = ".", features = ["client", "server", "tls"] }
+http-over-x = { path = ".", features = ["client", "server", "tls", "webdav"] }
 rcgen = "0.13"
 rstest = "0.28.0"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "test-util"] }
@@ -102,3 +105,6 @@ server = [
     "tokio/net",
 ]
 tls = ["server", "dep:tokio-rustls"]
+# Files over WebDAV: with `client`, a client's requests on them (`webdav::Files`); with `server`,
+# a filesystem of the server's served (`webdav::Filesystem`, `webdav::serve`).
+webdav = ["dep:dav-server", "dep:http-body-util", "dep:httpdate", "dep:roxmltree", "dep:url"]
