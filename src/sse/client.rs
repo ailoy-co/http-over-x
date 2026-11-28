@@ -1,36 +1,43 @@
-//! The client's end of a job's log: its event stream, read as entries.
+//! The client's end: the events a server sends, read as they come, and opened again after the
+//! last where the stream breaks.
 
 use futures_util::{Stream, StreamExt};
 use http::{HeaderMap, header};
 use serde::de::DeserializeOwned;
 use sse_stream::SseStream;
 
-use super::LogEntry;
+use super::Event;
 use crate::{Body, Client, Error, error::refused, full};
 
-/// How many times in a row a log whose connection broke is asked for again, after what was read
-/// of it, before the break is the caller's: a server's process replaced, or the connection to
-/// it lost, leaves the job running, and its log is all still there.
+/// How many times in a row a stream whose connection broke is asked for again, after what was
+/// read of it, before the break is the caller's: a server's process replaced, or the connection
+/// to it lost, leaves the events still there to read.
 const RESUMES: u32 = 5;
 
-/// The entries of the log at `path`, asked for with `headers`, each read as an `E`, after the
-/// `after`th if given: as many as the server sends, until its `end`. A connection that breaks on
-/// the way, over TCP, is opened again after the last entry read, up to five times in a row, a
-/// little longer apart each time: the server gone for a moment, or a proxy in front of it
-/// answering `502` to `504` for it, is as a break. Over stdio, the connection is the server's
-/// process, and a break is the caller's at once.
+/// The events at `path`, asked for with `headers`, each read as a `T`, after the `after`th if
+/// given.
 ///
-/// A stream the server ends before the `end`, having sent entries, is opened again at once after
-/// the last: one cut on the way reads on, and one whose job was removed is answered `404`. One
-/// that ends with nothing past where it was asked is read on only while its job runs, as a
-/// break: a job removed is its `404`, and one that has ended has nothing more, and its log ends
-/// there.
-pub fn log<'a, E: DeserializeOwned + Send + 'a>(
+/// A connection that breaks on the way, over TCP, is opened again after the last event read, up
+/// to five times in a row, a little longer apart each time: the server gone for a moment, or a
+/// proxy in front of it answering `502` to `504` for it, is as a break. Over stdio, the
+/// connection is the server's process, and a break is the caller's at once.
+///
+/// Where the server ends the stream, `reopen` says whether there is more to read: it is given
+/// the last event of that response, `None` for none, and answers whether to ask again after the
+/// last event read. Asked again at once where the response sent any; where it sent none, after a
+/// wait, as a break is. `|_| async { Ok(false) }` reads one stream to its end.
+pub fn events<'a, T, R, Reopening>(
     client: &'a Client,
     path: String,
     headers: HeaderMap,
     after: Option<u64>,
-) -> impl Stream<Item = Result<LogEntry<E>, Error>> + Send + use<'a, E> {
+    mut reopen: R,
+) -> impl Stream<Item = Result<Event<T>, Error>> + Send + use<'a, T, R, Reopening>
+where
+    T: DeserializeOwned + Clone + Send + 'a,
+    R: FnMut(Option<&Event<T>>) -> Reopening + Send + 'a,
+    Reopening: Future<Output = Result<bool, Error>> + Send,
+{
     async_stream::try_stream! {
         let mut response = Some(open(client, &path, &headers, after).await?);
         let (mut after, mut broken) = (after, 0);
@@ -43,14 +50,14 @@ pub fn log<'a, E: DeserializeOwned + Send + 'a>(
             let (broke, cut) = match opened {
                 Ok(opened) => {
                     let opened = SseStream::new(opened.into_body());
-                    let mut entries = std::pin::pin!(entries::<E>(opened, &path));
-                    let (mut broke, mut read, mut ended) = (None, false, false);
-                    while let Some(entry) = entries.next().await {
-                        match entry {
-                            Ok((entry, end)) => {
-                                after = Some(entry.id);
-                                (broken, read, ended) = (0, true, end);
-                                yield entry;
+                    let mut events = std::pin::pin!(read::<T>(opened));
+                    let (mut broke, mut last) = (None, None);
+                    while let Some(event) = events.next().await {
+                        match event {
+                            Ok(event) => {
+                                (after, broken) = (Some(event.id), 0);
+                                last = Some(event.clone());
+                                yield event;
                             }
                             Err(e @ Error::Transport(_)) => {
                                 broke = Some(e);
@@ -61,10 +68,9 @@ pub fn log<'a, E: DeserializeOwned + Send + 'a>(
                     }
                     match broke {
                         Some(e) => (e, true),
-                        None if ended => return,
-                        None if read => continue,
-                        None if !running(client, &path, &headers).await? => return,
-                        None => (Error::Transport(format!("{path} ended before its job")), false),
+                        None if !reopen(last.as_ref()).await? => return,
+                        None if last.is_some() => continue,
+                        None => (Error::Transport(format!("{path} ended with nothing new")), false),
                     }
                 }
                 Err(e @ Error::Transport(_)) => (e, true),
@@ -86,7 +92,7 @@ pub fn log<'a, E: DeserializeOwned + Send + 'a>(
     }
 }
 
-/// The log at `path` asked for with `headers`, after its `after`th entry if given.
+/// The events at `path` asked for with `headers`, after the `after`th if given.
 async fn open(
     client: &Client,
     path: &str,
@@ -110,36 +116,24 @@ async fn open(
     Ok(response)
 }
 
-/// Whether the job whose log is at `path`, `{job}/events`, runs still, asked with `headers`. A
-/// job removed is its refusal, `404`.
-async fn running(client: &Client, path: &str, headers: &HeaderMap) -> Result<bool, Error> {
-    let job = path.strip_suffix("/events").unwrap_or(path);
-    let job: serde_json::Value = client.get(job, headers.clone()).await?;
-    Ok(job["running"].as_bool().unwrap_or(false))
-}
-
-/// The entries of `events`, a log answered from `path`, each read as an `E`, and whether it is
-/// the log's `end`, until its body ends. A connection broken on the way is an
-/// [`Error::Transport`].
-pub fn entries<'a, E: DeserializeOwned + Send + 'a>(
+/// The events of `events`, one response's stream, each read as a `T`, until its body ends. An
+/// event with no `data` is passed over, and one with no `id` refused. A connection broken on
+/// the way is an [`Error::Transport`].
+pub fn read<'a, T: DeserializeOwned + Send + 'a>(
     mut events: SseStream<Body>,
-    path: &'a str,
-) -> impl Stream<Item = Result<(LogEntry<E>, bool), Error>> + Send + 'a {
+) -> impl Stream<Item = Result<Event<T>, Error>> + Send + 'a {
     async_stream::try_stream! {
         while let Some(event) = events.next().await {
-            let event = event.map_err(|e| Error::Transport(format!("reading the log: {e}")))?;
+            let event = event.map_err(|e| Error::Transport(format!("reading the events: {e}")))?;
             let Some(data) = event.data else {
                 continue;
             };
             let id = event
                 .id
                 .and_then(|id| id.parse().ok())
-                .ok_or_else(|| Error::Client(format!("an entry of {path} without its id")))?;
-            let read: serde_json::Value =
-                serde_json::from_str(&data).map_err(|e| Error::Client(e.to_string()))?;
-            let end = read.get("end").is_some();
-            let entry = serde_json::from_value(read).map_err(|e| Error::Client(e.to_string()))?;
-            yield (LogEntry { id, entry }, end);
+                .ok_or_else(|| Error::Client("an event without its id".into()))?;
+            let data = serde_json::from_str(&data).map_err(|e| Error::Client(e.to_string()))?;
+            yield Event { id, data };
         }
     }
 }

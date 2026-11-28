@@ -126,9 +126,9 @@ axum is not required. `embed`, `serve_stdio` and `serve_tcp` take any `tower::Se
 
 ## Streaming (SSE)
 
-A server streams to a client over server-sent events. What is streamed is a log: numbered entries, such as a long-running job's output, which a client can read while the job runs.
+A server streams to a client over server-sent events: numbered events, each JSON, which a client reads as they come and reads on from after the last it got when the stream breaks. A long-running job's output is one.
 
-The server keeps each job's entries in an `sse::Log` and answers `GET {job}/events` with its stream:
+The server keeps the events in an `sse::Log` and answers a request for them with its stream, from after the `Last-Event-ID` the request names:
 
 ```rust
 use std::sync::Arc;
@@ -142,28 +142,32 @@ async fn events(State(log): State<Arc<sse::Log<Value>>>, headers: HeaderMap) -> 
     ([(CONTENT_TYPE, "text/event-stream")], stream)
 }
 
-// Keeps 1000 entries, then one `truncated` in place of the rest.
+// Keeps 1000 events, then one `truncated` in place of the rest.
 let log = sse::Log::new(1000, json!({"truncated": {}}));
 let router = Router::new().route("/jobs/j1/events", get(events)).with_state(log.clone());
 
 // As the job runs:
 log.push(json!({"stdout": "hello"}));
+// The last event: every reader's stream ends after it.
 log.end(json!({"end": {"code": 0}}), || ());
 ```
 
-The client reads the entries as they come, until the one with an `end` member:
+The client reads them as `sse::Event`s, each its `id` and its `data`:
 
 ```rust
 use futures_util::StreamExt;
 
-let mut log = std::pin::pin!(sse::log::<Value>(&client, "/jobs/j1/events".into(), HeaderMap::new(), None));
-while let Some(entry) = log.next().await {
-    let entry = entry?;
-    println!("{}: {}", entry.id, entry.entry);
+let events = sse::events::<Value, _, _>(&client, "/jobs/j1/events".into(), HeaderMap::new(), None, |_| async { Ok(false) });
+let mut events = std::pin::pin!(events);
+while let Some(event) = events.next().await {
+    let event = event?;
+    println!("{}: {}", event.id, event.data);
 }
 ```
 
-Entries are any type `serde` reads and writes, an enum of your own in place of `Value`. Over TCP, a log whose connection breaks is read on from after the last entry the client got. The fourth argument starts a read after a given entry.
+Over TCP, a stream whose connection breaks is opened again after the last event read. Where the server ends the stream, the last argument says whether there is more to read: it is given the last event of that response, or `None`, and answers whether to ask again. `|_| async { Ok(false) }` reads one stream to its end; a job's log asks again until its `end` event, and where a response sent nothing, while the job runs. The fourth argument starts a read after a given event.
+
+`sse::read` reads the events of one response that is already open.
 
 ## WebSockets
 
@@ -306,7 +310,7 @@ The two ends share a few conventions, and a server on this crate follows them:
 | Refusals | The status, with `{"error": {"code": "...", "message": "..."}}`. Other members of `error` reach the client as they are. |
 | Refused for now | `429` and `503`, with `Retry-After` in seconds. A `429` whose `code` is `quota` with a `reason` other than `requests` is not sent again. A `503` whose `code` is `capacity` says nothing of the request was done. |
 | Authentication | Over TCP, `Authorization: Bearer <token>`, `Authorization: Basic <credentials>`, or the client's certificate in mutual TLS. Over stdio, none: the client started the server. |
-| Logs | A `text/event-stream` at `{job}/events`. Each entry has an `id`, counted from `1`, and the last has an `end` member. A reader sends `Last-Event-ID` to read on. `GET {job}` answers whether the job is `running`. |
+| Events | A `text/event-stream` of JSON events, each with an `id` counted from `1`. A reader sends `Last-Event-ID` to read on. |
 | Files | WebDAV (RFC 4918) class 1 under a path, each file written whole by `PUT`. |
 
 ## Status

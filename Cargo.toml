@@ -28,7 +28,8 @@ tokio = { version = "1", features = ["sync"], optional = true }
 url = { version = "2", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-dav-server = { version = "0.12", default-features = false, optional = true }
+# `PROPPATCH`, which WebDAV class 1 asks for, is behind its `proppatch` feature.
+dav-server = { version = "0.12", default-features = false, features = ["proppatch"], optional = true }
 hyper = { version = "1", optional = true }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }

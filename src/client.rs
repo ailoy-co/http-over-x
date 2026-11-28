@@ -1,8 +1,9 @@
 //! The client's end, in layers: the [`transport`] to the server, TCP or stdio, which
 //! sends a request and answers its response; [`Client::send`] over it, what every request
 //! carries and how a refusal is answered, over either; and the protocols on that, each built on
-//! `send` alone: JSON resources ([`Client::get`] and the like), a job's log
-//! ([`sse::log`](crate::sse::log)) and a [`websocket`].
+//! `send` alone: JSON resources ([`Client::get`] and the like), server-sent events
+//! ([`sse::events`](crate::sse::events)), files over WebDAV ([`webdav`](crate::webdav)) and a
+//! [`websocket`].
 
 mod transport;
 #[cfg(not(target_arch = "wasm32"))]

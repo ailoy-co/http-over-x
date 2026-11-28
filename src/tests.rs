@@ -233,11 +233,33 @@ async fn unauthorized(#[values(Tcp, Stdio)] over: Over) {
     }
 }
 
-/// A job's log kept by `sse::Log` is read by `sse::log` entry by entry as the job writes
-/// it, to its end; and from after a given entry.
+/// Whether a job's log goes on after `last`, the last event a response sent: not after its
+/// `end`, and where the response sent none, while the job at `job` runs.
+fn job_goes_on<'a>(
+    client: &'a Client,
+    job: &'a str,
+) -> impl FnMut(Option<&sse::Event<Line>>) -> futures_util::future::BoxFuture<'a, Result<bool, Error>>
++ Send
++ 'a {
+    move |last| {
+        let ended = last.map(|event| matches!(event.data, Line::End { .. }));
+        Box::pin(async move {
+            match ended {
+                Some(ended) => Ok(!ended),
+                None => {
+                    let job: Value = client.get(job, HeaderMap::new()).await?;
+                    Ok(job["running"] == true)
+                }
+            }
+        })
+    }
+}
+
+/// Events kept by `sse::Log` are read by `sse::events` one by one as they are pushed, to the
+/// last; and from after a given one.
 #[rstest]
 #[tokio::test]
-async fn log_stream(#[values(Tcp, Stdio)] over: Over) {
+async fn event_stream(#[values(Tcp, Stdio)] over: Over) {
     let log = sse::Log::new(100, Line::Stdout("...".into()));
     let events = |State(log): State<Arc<sse::Log<Line>>>, headers: HeaderMap| async move {
         (
@@ -251,27 +273,33 @@ async fn log_stream(#[values(Tcp, Stdio)] over: Over) {
     let client = over.client(router).await;
 
     log.push(Line::Stdout("a".into()));
-    let mut entries = std::pin::pin!(sse::log::<Line>(
+    let read_once = |_: Option<&sse::Event<Line>>| async { Ok(false) };
+    let mut entries = std::pin::pin!(sse::events::<Line, _, _>(
         &client,
         "/jobs/j/events".into(),
         HeaderMap::new(),
-        None
+        None,
+        read_once,
     ));
     let first = entries.next().await.unwrap().unwrap();
-    assert_eq!((first.id, first.entry), (1, Line::Stdout("a".into())));
+    assert_eq!((first.id, first.data), (1, Line::Stdout("a".into())));
     // Written while the stream is open.
     log.push(Line::Stdout("b".into()));
     let second = entries.next().await.unwrap().unwrap();
-    assert_eq!((second.id, second.entry), (2, Line::Stdout("b".into())));
+    assert_eq!((second.id, second.data), (2, Line::Stdout("b".into())));
     log.end(Line::End { code: 0 }, || ());
     let last = entries.next().await.unwrap().unwrap();
-    assert_eq!((last.id, last.entry), (3, Line::End { code: 0 }));
+    assert_eq!((last.id, last.data), (3, Line::End { code: 0 }));
     assert!(entries.next().await.is_none());
 
-    let ids: Vec<_> = sse::log::<Line>(&client, "/jobs/j/events".into(), HeaderMap::new(), Some(1))
-        .map(|entry| entry.unwrap().id)
-        .collect()
-        .await;
+    let after_1 = sse::events::<Line, _, _>(
+        &client,
+        "/jobs/j/events".into(),
+        HeaderMap::new(),
+        Some(1),
+        read_once,
+    );
+    let ids: Vec<_> = after_1.map(|entry| entry.unwrap().id).collect().await;
     assert_eq!(ids, [2, 3]);
 }
 
@@ -467,11 +495,11 @@ async fn retry_only_if_repeatable(#[values(Tcp, Stdio)] over: Over) {
     assert_eq!(answered.status(), 201);
     assert_eq!(asked.swap(0, SeqCst), 2, "nothing done: sent again");
 }
-/// A log stream cut mid-way: over TCP the client reconnects with `Last-Event-ID`, past a
+/// An event stream cut mid-way: over TCP the client reconnects with `Last-Event-ID`, past a
 /// proxy's 502, and reads to the end; over stdio the cut is an error at once.
 #[rstest]
 #[tokio::test]
-async fn log_resumes_after_disconnect(#[values(Tcp, Stdio)] over: Over) {
+async fn events_resume_after_disconnect(#[values(Tcp, Stdio)] over: Over) {
     // The `Last-Event-ID` of each request.
     let asked = Arc::new(Mutex::new(Vec::new()));
     let log = |State(asked): State<Arc<Mutex<Vec<Option<String>>>>>, headers: HeaderMap| async move {
@@ -512,10 +540,16 @@ async fn log_resumes_after_disconnect(#[values(Tcp, Stdio)] over: Over) {
         .route("/log", get(log))
         .with_state(asked.clone());
     let client = over.client(router).await;
-    let read: Vec<_> = sse::log::<Line>(&client, "/log".into(), HeaderMap::new(), None)
-        .map(|entry| entry.map(|entry| entry.id))
-        .collect()
-        .await;
+    let read: Vec<_> = sse::events(
+        &client,
+        "/log".into(),
+        HeaderMap::new(),
+        None,
+        job_goes_on(&client, "/job"),
+    )
+    .map(|entry| entry.map(|entry| entry.id))
+    .collect()
+    .await;
     let again = Some("2".to_owned());
     match over {
         Tcp => {
@@ -531,12 +565,12 @@ async fn log_resumes_after_disconnect(#[values(Tcp, Stdio)] over: Over) {
         }
     }
 }
-/// A log stream the server closes before the `end` entry is reopened after the last entry
-/// read: it reads on, ends with the job's 404 if the job was removed, waits while the job
-/// runs, and stops at once if the log had already ended.
+/// An event stream the server closes is opened again after the last event read where `reopen`
+/// says there is more: a job's log closed before its `end` reads on, ends with the job's 404 if
+/// the job was removed, waits while the job runs, and stops at once if the log had ended.
 #[rstest]
 #[tokio::test]
-async fn log_resumes_after_early_end(#[values(Tcp, Stdio)] over: Over) {
+async fn events_reopen_after_early_end(#[values(Tcp, Stdio)] over: Over) {
     // Each request for a log: its job, and the `Last-Event-ID` it came with.
     let asked = Arc::new(Mutex::new(Vec::new()));
     let events = |State(asked): State<Arc<Mutex<Vec<String>>>>,
@@ -583,11 +617,13 @@ async fn log_resumes_after_early_end(#[values(Tcp, Stdio)] over: Over) {
         ("waiting", None, vec![Ok(1), Ok(2), Ok(3)]),
         ("ended", Some(3), vec![]),
     ] {
-        let entries: Vec<_> = sse::log::<Line>(
+        let at = format!("/jobs/{job}");
+        let entries: Vec<_> = sse::events(
             &client,
-            format!("/jobs/{job}/events"),
+            format!("{at}/events"),
             HeaderMap::new(),
             after,
+            job_goes_on(&client, &at),
         )
         .map(|entry| entry.map(|entry| entry.id).map_err(|e| e.status()))
         .collect()
@@ -1004,6 +1040,19 @@ async fn webdav_refusals(#[values(Tcp, Stdio)] over: Over) {
     let outside = send("GET", "/filesx", None).await.unwrap();
     assert_eq!(outside.status(), StatusCode::BAD_REQUEST);
     assert_eq!(files.read_text("a").await.unwrap(), "three");
+
+    // A `PROPPATCH`, which WebDAV class 1 asks a server for, is answered with the status of
+    // each property: none kept here, yet a `207`, not a `501`.
+    let proppatch = http::Request::builder()
+        .method("PROPPATCH")
+        .uri("/files/a")
+        .header(CONTENT_TYPE, "application/xml")
+        .body(full(
+            r#"<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><D:displayname>a</D:displayname></D:prop></D:set></D:propertyupdate>"#,
+        ))
+        .unwrap();
+    let patched = client.send(proppatch).await.unwrap();
+    assert_eq!(patched.status(), StatusCode::MULTI_STATUS);
 }
 
 /// Two writes with `If-Match` of one file, both checked before their bodies arrive: the first

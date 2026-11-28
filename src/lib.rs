@@ -25,14 +25,13 @@
 //! - **HTTP/2** over either transport: agreed on as TLS opens over `https`, and spoken from the
 //!   first byte over `http` and stdio. A WebSocket ([`websocket`]) is one stream of it, opened
 //!   with an extended CONNECT (RFC 8441), which the server's end enables.
-//! - **Events**: a job's log is a `text/event-stream` at `{job}/events`, each entry numbered by
-//!   its `id` and the last one carrying an `end` member, read from after `Last-Event-ID`
-//!   ([`sse`]). `GET {job}` answers whether it is `running` still.
+//! - **Events**: a `text/event-stream` of JSON events, each numbered by its `id` from `1`, read
+//!   on from after `Last-Event-ID` where it breaks ([`sse`]).
 //! - **Files**: a server's files under a path, over WebDAV ([`webdav`]): the server implements
 //!   `webdav::Filesystem` and hands each request to `webdav::serve`; a client asks for them
 //!   through `Client::webdav`.
 //!
-//! [`Auth`], [`Token`] and [`sse::LogEntry`] are always built; the client's end is the `client` feature,
+//! [`Auth`], [`Token`] and [`sse::Event`] are always built; the client's end is the `client` feature,
 //! on by default, the server's end the `server` feature, and its TLS the `tls` feature. The
 //! files over WebDAV are the `webdav` feature, at either end.
 //!

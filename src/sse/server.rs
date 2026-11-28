@@ -1,4 +1,4 @@
-//! The server's end of a job's log: the entries it keeps, and its event stream.
+//! The server's end: the events it keeps, and the stream of them a client reads.
 
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
@@ -9,8 +9,9 @@ use http::HeaderMap;
 use serde::Serialize;
 use tokio::sync::watch;
 
-/// A job's log, kept whole up to `limit` entries before its end, and read by any number of
-/// [`events`](Log::events) streams at once.
+/// The events a server sends, numbered from `1` as they are pushed and kept to be sent again
+/// from after any of them: whole up to `limit` before the last, and read by any number of
+/// [`events`](Log::events) streams at once. A long-running job's output is one.
 pub struct Log<E> {
     state: Mutex<State<E>>,
     changed: watch::Sender<()>,
@@ -23,13 +24,13 @@ struct State<E> {
     entries: Vec<E>,
     truncated: bool,
     ended: bool,
-    /// The job was removed: a reader's stream ends where it is, or at the end of one that has
-    /// ended.
+    /// What the events were of is gone: a reader's stream ends where it is, or at the end of
+    /// one that has ended.
     removed: bool,
 }
 
 impl<E: Clone + Serialize + Send + Sync + 'static> Log<E> {
-    /// An empty log that keeps `limit` entries before its end, and `truncated` once past it.
+    /// An empty log that keeps `limit` events before its last, and `truncated` once past it.
     pub fn new(limit: usize, truncated: E) -> Arc<Log<E>> {
         Arc::new(Log {
             state: Mutex::new(State {
@@ -44,7 +45,8 @@ impl<E: Clone + Serialize + Send + Sync + 'static> Log<E> {
         })
     }
 
-    /// Keep `entry`, unless the log is past its limit or has ended.
+    /// Keep `entry`, and send it to every reader, unless the log is past its limit or has
+    /// ended.
     pub fn push(&self, entry: E) {
         let mut state = self.state.lock().unwrap();
         if state.ended {
@@ -62,9 +64,9 @@ impl<E: Clone + Serialize + Send + Sync + 'static> Log<E> {
         self.changed.send_replace(());
     }
 
-    /// Keep `end` last, past the limit too, and run `ended` before any reader sees it, so what
-    /// it changes of the job is there for a reader that asks once the stream ends. False, and
-    /// nothing run, if the log had ended already.
+    /// Keep `end` as the last event, past the limit too, and end every reader's stream after it.
+    /// `ended` runs before any reader sees it, so what it changes is there for a reader that asks
+    /// once the stream ends. False, and nothing run, if the log had ended already.
     pub fn end(&self, end: E, ended: impl FnOnce()) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.ended {
@@ -78,16 +80,16 @@ impl<E: Clone + Serialize + Send + Sync + 'static> Log<E> {
         true
     }
 
-    /// End every reader's stream where it is, or, once the log has ended, at its end: the job
-    /// is gone.
+    /// End every reader's stream where it is, or, once the log has ended, at its end: what the
+    /// events were of is gone.
     pub fn remove(&self) {
         self.state.lock().unwrap().removed = true;
         self.changed.send_replace(());
     }
 
-    /// The entries after the one `Last-Event-ID` in `headers` names, or all of them, as the
-    /// body of a `text/event-stream`: each as it comes, until the end, or the removal of a job
-    /// that has none.
+    /// The events after the one `Last-Event-ID` in `headers` names, or all of them, as the body
+    /// of a `text/event-stream`: each as it comes, until the last, or the log's removal before
+    /// it has one.
     pub fn events(
         self: Arc<Self>,
         headers: &HeaderMap,
@@ -122,9 +124,9 @@ impl<E: Clone + Serialize + Send + Sync + 'static> Log<E> {
         )
     }
 
-    /// An event of `first`, with no `id`, then every entry from the log's first as
-    /// [`events`](Log::events) sends them: the entries keep their numbers in the log, so a
-    /// reader cut off reads on from `events` after the last entry it read.
+    /// An event of `first`, with no `id`, then every event from the log's first as
+    /// [`events`](Log::events) sends them: they keep their numbers in the log, so a reader cut
+    /// off reads on from `events` after the last it read.
     pub fn events_led_by(
         self: Arc<Self>,
         first: &impl Serialize,
