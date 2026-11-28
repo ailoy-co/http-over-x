@@ -74,7 +74,7 @@ pub fn log<'a, E: DeserializeOwned + Send + 'a>(
                 Err(broke)?;
             }
             broken += 1;
-            tokio::time::sleep(std::time::Duration::from_millis(250 << broken)).await;
+            crate::client::sleep(std::time::Duration::from_millis(250 << broken)).await;
         }
     }
 }

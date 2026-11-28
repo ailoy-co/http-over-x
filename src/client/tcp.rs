@@ -1,6 +1,7 @@
 //! The client's end of HTTP over TCP: the server at a base URL, each endpoint a path under it.
 
 use std::net::IpAddr;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -86,24 +87,60 @@ impl Tcp {
         // The request's own headers win over the ones sent with every request.
         let mut headers = current(&self.headers);
         headers.extend(parts.headers);
+        // A browser's fetch takes a body whole.
+        #[cfg(target_arch = "wasm32")]
+        let body = body
+            .collect()
+            .await
+            .map_err(|e| Error::Transport(e.to_string()))?
+            .to_bytes();
+        #[cfg(not(target_arch = "wasm32"))]
+        let body = reqwest::Body::wrap(body);
         let request = current(&self.http)
             .request(parts.method, url)
-            .body(reqwest::Body::wrap(body));
+            .body(body);
         let authorization = self
             .credentials
             .authorization()
             .await
             .map_err(Error::Client)?;
-        let response = authorized(request, headers, authorization)
-            .send()
+        let sent = authorized(request, headers, authorization).send();
+        // A browser's fetch is not Send, and there is one thread for it.
+        #[cfg(target_arch = "wasm32")]
+        let sent = send_wrapper::SendWrapper::new(sent);
+        let response = sent
             .await
             .map_err(|e| Error::Transport(format!("{e:#}")))?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             self.credentials.refused();
         }
-        let response: http::Response<reqwest::Body> = response.into();
-        Ok(response.map(|body| body.map_err(std::io::Error::other).boxed()))
+        Ok(answered(response))
     }
+}
+
+/// `response`, as either transport's.
+#[cfg(not(target_arch = "wasm32"))]
+fn answered(response: reqwest::Response) -> http::Response<Body> {
+    let response: http::Response<reqwest::Body> = response.into();
+    response.map(|body| body.map_err(std::io::Error::other).boxed())
+}
+
+/// `response`, as either transport's: its body read as it comes, on the one thread a browser's
+/// fetch is read on.
+#[cfg(target_arch = "wasm32")]
+fn answered(response: reqwest::Response) -> http::Response<Body> {
+    use futures_util::TryStreamExt;
+
+    let mut answered = http::Response::builder().status(response.status());
+    if let Some(headers) = answered.headers_mut() {
+        *headers = response.headers().clone();
+    }
+    let body = send_wrapper::SendWrapper::new(response.bytes_stream())
+        .map_ok(http_body::Frame::data)
+        .map_err(std::io::Error::other);
+    answered
+        .body(http_body_util::StreamBody::new(body).boxed())
+        .expect("a valid response")
 }
 
 /// `request` with `headers`, and `authorization` as its `Authorization` in place of any among
@@ -136,6 +173,7 @@ fn http(base: &Url, auth: &Auth) -> Result<reqwest::Client, Error> {
 }
 
 /// [`http`], yet to be built.
+#[cfg(not(target_arch = "wasm32"))]
 fn builder(base: &Url, auth: &Auth) -> Result<reqwest::ClientBuilder, Error> {
     not_in_the_clear(base, auth)?;
     let Auth::Mtls { cert, key, ca } = auth else {
@@ -166,6 +204,24 @@ fn builder(base: &Url, auth: &Auth) -> Result<reqwest::ClientBuilder, Error> {
         .filter(|authorities| !authorities.is_empty())
         .ok_or_else(|| Error::Client(format!("no certificate, in PEM, in {}", ca.display())))?;
     Ok(builder.tls_certs_merge(authorities))
+}
+
+/// [`http`], yet to be built: in a browser, which shows a certificate of its own choosing and
+/// runs no command, a token or a password alone.
+#[cfg(target_arch = "wasm32")]
+fn builder(base: &Url, auth: &Auth) -> Result<reqwest::ClientBuilder, Error> {
+    not_in_the_clear(base, auth)?;
+    match auth {
+        Auth::Mtls { .. } => Err(Error::Client(
+            "a certificate is the browser's to show: give none in a browser".into(),
+        )),
+        Auth::Bearer {
+            token: crate::Token::Command { program, .. },
+        } => Err(Error::Client(format!(
+            "{program} is not run for a token in a browser: give the token"
+        ))),
+        _ => Ok(reqwest::Client::builder()),
+    }
 }
 
 /// Refuses `auth` to `base` when its token or password would go in the clear: over `http` to

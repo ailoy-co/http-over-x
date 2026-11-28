@@ -16,17 +16,26 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc"]
 http = { version = "1", optional = true }
 http-body = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
-hyper = { version = "1", optional = true }
-hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 percent-encoding = { version = "2", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", optional = true }
 serde_path_to_error = { version = "0.1", optional = true }
 sse-stream = { version = "0.2", optional = true }
+tokio = { version = "1", features = ["sync"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+hyper = { version = "1", optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"], optional = true }
 tokio-rustls = { version = "0.26", optional = true }
 tower-service = { version = "0.3", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+gloo-timers = { version = "0.3", features = ["futures"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["stream"], optional = true }
+send_wrapper = { version = "0.6", features = ["futures"], optional = true }
+web-time = { version = "1", optional = true }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
@@ -42,15 +51,19 @@ client = [
     "dep:async-stream",
     "dep:bytes",
     "dep:futures-util",
+    "dep:gloo-timers",
     "dep:http",
+    "dep:http-body",
     "dep:http-body-util",
     "dep:hyper",
     "dep:hyper-util",
     "dep:percent-encoding",
     "dep:reqwest",
+    "dep:send_wrapper",
     "dep:serde_json",
     "dep:sse-stream",
     "dep:tokio",
+    "dep:web-time",
     "hyper/client",
     "hyper/http2",
 ]

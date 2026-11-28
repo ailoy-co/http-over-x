@@ -13,6 +13,7 @@ const MARGIN: Duration = Duration::from_secs(60);
 
 /// How long a command has to print a token: one waiting on a person -- a keychain's prompt no
 /// one sees, from a process with no terminal -- is killed, and the request fails saying so.
+#[cfg(not(target_arch = "wasm32"))]
 const PRINTS_WITHIN: Duration = if cfg!(test) {
     Duration::from_secs(2)
 } else {
@@ -133,8 +134,19 @@ impl Credentials {
     }
 }
 
+/// Never run in a browser, which refuses such an auth as it is given.
+#[cfg(target_arch = "wasm32")]
+async fn run(
+    program: &str,
+    _args: &[String],
+    _refused: bool,
+) -> Result<(String, Option<Duration>), String> {
+    Err(format!("{program} is not run for a token in a browser"))
+}
+
 /// What `program` with `args` prints: a token alone, or `{"token": ..., "expires_in": <seconds>}`.
 /// Run with [`TOKEN_REFUSED`] set to `1` in its environment once the server `refused` its last.
+#[cfg(not(target_arch = "wasm32"))]
 async fn run(
     program: &str,
     args: &[String],

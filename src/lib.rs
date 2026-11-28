@@ -28,6 +28,10 @@
 //!
 //! [`Auth`], [`Token`] and [`sse::LogEntry`] are always built; the client's end is the `client` feature,
 //! on by default, the server's end the `server` feature, and its TLS the `tls` feature.
+//!
+//! In a browser (`wasm32-unknown-unknown`), the client reaches a server by
+//! [`Client::connect`] alone, through the browser's fetch, with a token given or a password:
+//! no child to spawn, no command to print a token, and the certificate the browser's own.
 
 #[cfg(feature = "server")]
 mod args;

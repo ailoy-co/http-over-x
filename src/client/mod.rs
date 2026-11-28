@@ -2,6 +2,7 @@
 //! closing tell apart. It knows no endpoint's protocol; each is built on [`Client::send`].
 
 mod credentials;
+#[cfg(not(target_arch = "wasm32"))]
 mod stdio;
 mod tcp;
 
@@ -15,8 +16,17 @@ use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Serialize, de::DeserializeOwned};
 
+// The clock waits are counted by: the runtime's natively, which a test may pause; the
+// browser's in one, where `std`'s has none.
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::time::Instant;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
+
 pub use self::credentials::TOKEN_REFUSED;
-use self::{stdio::Stdio, tcp::Tcp};
+#[cfg(not(target_arch = "wasm32"))]
+use self::stdio::Stdio;
+use self::tcp::Tcp;
 use crate::{Auth, Error, error::refused};
 
 /// A request's or a response's body, as either transport carries it.
@@ -89,9 +99,19 @@ async fn for_now(
     (http::Response::from_parts(parts, full(bytes)), said)
 }
 
-/// How a client reaches the server's endpoints.
+/// `duration` waited out: by the runtime's clock natively, which a test may pause, and by the
+/// browser's timer in one.
+pub(crate) async fn sleep(duration: Duration) {
+    #[cfg(not(target_arch = "wasm32"))]
+    tokio::time::sleep(duration).await;
+    #[cfg(target_arch = "wasm32")]
+    send_wrapper::SendWrapper::new(gloo_timers::future::sleep(duration)).await;
+}
+
+/// How a client reaches the server's endpoints. In a browser, only over HTTP.
 enum Connection {
     Tcp(Tcp),
+    #[cfg(not(target_arch = "wasm32"))]
     Stdio(Stdio),
 }
 
@@ -101,6 +121,7 @@ impl Connection {
     async fn send(&self, request: http::Request<Body>) -> Result<http::Response<Body>, Error> {
         match self {
             Connection::Tcp(tcp) => tcp.send(request).await,
+            #[cfg(not(target_arch = "wasm32"))]
             Connection::Stdio(stdio) => stdio.send(request).await,
         }
     }
@@ -127,7 +148,8 @@ impl Client {
     /// it over its stdin and stdout: whatever `command` set for those two is replaced, and it
     /// runs in a process group of its own, out of reach of the terminal's Ctrl-C. The rest of it
     /// (arguments, environment, directory, stderr) is the caller's. Must be called inside a
-    /// tokio runtime.
+    /// tokio runtime. Not in a browser.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn spawn(command: impl Into<tokio::process::Command>) -> io::Result<Self> {
         Stdio::spawn(command).map(|stdio| Self::new(Connection::Stdio(stdio)))
     }
@@ -148,7 +170,7 @@ impl Client {
     /// [`spawn`](Self::spawn) would start a server of it as a child. No credentials are sent,
     /// as over stdio, and the service is dropped once the client is. Must be called inside a
     /// tokio runtime.
-    #[cfg(feature = "server")]
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
     pub fn embed<S, B>(service: S) -> Self
     where
         S: tower_service::Service<
@@ -175,6 +197,7 @@ impl Client {
     pub fn set_auth(&self, auth: Auth) -> Result<(), Error> {
         match &self.connection {
             Connection::Tcp(tcp) => tcp.set_auth(auth),
+            #[cfg(not(target_arch = "wasm32"))]
             Connection::Stdio(_) => Ok(()),
         }
     }
@@ -184,8 +207,10 @@ impl Client {
     /// connection. Over stdio, where none are sent, nothing changes: a header that goes over
     /// either transport is [`set_header`](Self::set_header)'s.
     pub fn set_headers(&self, headers: HeaderMap) {
-        if let Connection::Tcp(tcp) = &self.connection {
-            tcp.set_headers(headers);
+        match &self.connection {
+            Connection::Tcp(tcp) => tcp.set_headers(headers),
+            #[cfg(not(target_arch = "wasm32"))]
+            Connection::Stdio(_) => {}
         }
     }
 
@@ -223,7 +248,7 @@ impl Client {
             )));
         }
         let (parts, body) = request.into_parts();
-        let small = hyper::body::Body::size_hint(&body)
+        let small = http_body::Body::size_hint(&body)
             .exact()
             .is_some_and(|size| size <= REPLAYABLE);
         if !small {
@@ -234,7 +259,7 @@ impl Client {
             .await
             .map_err(|e| Error::Transport(e.to_string()))?
             .to_bytes();
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         let conditional = [http::header::IF_MATCH, http::header::IF_NONE_MATCH]
             .iter()
             .any(|condition| parts.headers.contains_key(condition));
@@ -280,7 +305,7 @@ impl Client {
                 return Ok(response);
             }
             maybe_done |= !said.undone;
-            tokio::time::sleep(wait).await;
+            sleep(wait).await;
             backoff *= 2;
         }
     }
@@ -315,6 +340,7 @@ impl Client {
     fn renews(&self) -> bool {
         match &self.connection {
             Connection::Tcp(tcp) => tcp.credentials.renews(),
+            #[cfg(not(target_arch = "wasm32"))]
             Connection::Stdio(_) => false,
         }
     }
@@ -322,6 +348,7 @@ impl Client {
     /// End the session. Over stdio, close the server's stdin and kill it if it has not exited
     /// within five seconds; over HTTP there is nothing to end.
     pub async fn close(self) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Connection::Stdio(stdio) = self.connection {
             stdio.close().await;
         }
