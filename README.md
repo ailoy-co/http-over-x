@@ -305,13 +305,13 @@ The two ends share a few conventions, and a server on this crate follows them:
 
 | | |
 | --- | --- |
-| HTTP | HTTP/2, over TCP and stdio alike: agreed on as TLS opens over `https`, and spoken from the first byte (prior knowledge) over `http` and stdio. |
+| HTTP | HTTP/2, over TCP and stdio alike: agreed on as TLS opens over `https`, and spoken from the first byte (prior knowledge) over `http` and stdio. Over TCP, an event stream and a WebSocket go on HTTP/1.1 (below). |
 | WebSockets | Over TCP, an HTTP/1.1 `Upgrade` (RFC 6455) on a connection of its own. Over stdio, an extended CONNECT (RFC 8441) on the HTTP/2 connection. |
 | Bodies | JSON, in and out. |
 | Refusals | The status, with `{"error": {"code": "...", "message": "..."}}`. Other members of `error` reach the client as they are. |
 | Refused for now | `429` and `503`, with `Retry-After` in seconds. A `429` whose `code` is `quota` with a `reason` other than `requests` is not sent again. A `503` whose `code` is `capacity` says nothing of the request was done. |
 | Authentication | Over TCP, `Authorization: Bearer <token>`, `Authorization: Basic <credentials>`, or the client's certificate in mutual TLS. Over stdio, none: the client started the server. |
-| Events | A `text/event-stream` of JSON events, each with an `id` counted from `1`. A reader sends `Last-Event-ID` to read on. |
+| Events | A `text/event-stream` of JSON events, each with an `id` counted from `1`. A reader sends `Last-Event-ID` to read on. Over TCP, each on an HTTP/1.1 connection of its own, so that one held open takes none of the HTTP/2 connection's streams. |
 | Files | WebDAV (RFC 4918) class 1 under a path, each file written whole by `PUT`. |
 
 ## Status

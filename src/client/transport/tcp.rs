@@ -1,9 +1,10 @@
 //! The client's end of HTTP over TCP: the server at a base URL, each endpoint a path under it,
 //! over HTTP/2: agreed on as TLS opens over `https`, and spoken from the first byte over
 //! `http`. A request that upgrades its connection (`Upgrade`), as a WebSocket opens, goes over
-//! HTTP/1.1, which alone has one. Natively over hyper, its connections pooled, through the
-//! proxy the environment names (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`); in a browser, through
-//! its fetch.
+//! HTTP/1.1, which alone has one, and so does an event stream, a connection each, so that those
+//! held open take none of the streams a server lets an HTTP/2 connection have at once. Natively
+//! over hyper, its connections pooled, through the proxy the environment names (`HTTPS_PROXY`,
+//! `HTTP_PROXY`, `NO_PROXY`); in a browser, through its fetch.
 
 use std::net::IpAddr;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -292,7 +293,9 @@ mod native {
     use crate::Error;
 
     /// The connections requests go by, kept open and shared: HTTP/2's, and HTTP/1.1's for a
-    /// request that upgrades its connection (`Upgrade`), which HTTP/2 has none of.
+    /// request held open as long as what it carries goes on: one that upgrades its connection
+    /// (`Upgrade`), which HTTP/2 has none of, and an event stream, which would otherwise hold
+    /// one of the streams a server lets an HTTP/2 connection have at once.
     #[derive(Clone)]
     pub(crate) struct Pool {
         http2: Client<hyper_rustls::HttpsConnector<Proxied>, Body>,
@@ -302,7 +305,12 @@ mod native {
     impl Pool {
         /// Send `request` over the connections it goes by.
         pub(super) fn request(&self, request: http::Request<Body>) -> ResponseFuture {
-            if request.headers().contains_key(http::header::UPGRADE) {
+            let headers = request.headers();
+            let held_open = headers.contains_key(http::header::UPGRADE)
+                || headers
+                    .get(http::header::ACCEPT)
+                    .is_some_and(|accept| accept == "text/event-stream");
+            if held_open {
                 self.http1.request(request)
             } else {
                 self.http2.request(request)

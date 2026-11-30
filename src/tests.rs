@@ -303,6 +303,64 @@ async fn event_stream(#[values(Tcp, Stdio)] over: Over) {
     assert_eq!(ids, [2, 3]);
 }
 
+/// Over TCP, an event stream held open leaves the requests beside it unhindered, however few
+/// streams the server lets an HTTP/2 connection have at once: here one.
+#[tokio::test]
+async fn event_stream_takes_no_stream_of_the_requests() {
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo},
+        server::conn::auto,
+        service::TowerToHyperService,
+    };
+
+    let log = sse::Log::new(100, Line::Stdout("...".into()));
+    let events = |State(log): State<Arc<sse::Log<Line>>>, headers: HeaderMap| async move {
+        (
+            [(CONTENT_TYPE, "text/event-stream")],
+            axum::body::Body::from_stream(log.events(&headers)),
+        )
+    };
+    let router = Router::new()
+        .route("/jobs/j/events", get(events))
+        .route("/ping", get(|| async { Json(true) }))
+        .with_state(log.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = TowerToHyperService::new(router.clone());
+            tokio::spawn(async move {
+                let mut builder = auto::Builder::new(TokioExecutor::new());
+                builder.http2().max_concurrent_streams(1);
+                let _ = builder
+                    .serve_connection_with_upgrades(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    let client = Client::connect(&url, Auth::None).unwrap();
+
+    log.push(Line::Stdout("a".into()));
+    let mut entries = std::pin::pin!(sse::events::<Line, _, _>(
+        &client,
+        "/jobs/j/events".into(),
+        HeaderMap::new(),
+        None,
+        |_: Option<&sse::Event<Line>>| async { Ok(false) },
+    ));
+    let first = entries.next().await.unwrap().unwrap();
+    assert_eq!(first.data, Line::Stdout("a".into()));
+    for _ in 0..2 {
+        let pinged = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.get::<bool>("/ping", HeaderMap::new()),
+        )
+        .await;
+        assert!(matches!(pinged, Ok(Ok(true))), "{pinged:?}");
+    }
+}
+
 /// A 503 or a 429 is retried, after `Retry-After` or a backoff, until the request succeeds.
 #[rstest]
 #[tokio::test]

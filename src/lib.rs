@@ -27,7 +27,8 @@
 //!   over TCP, upgraded from HTTP/1.1 (RFC 6455), and over stdio a stream of the one
 //!   connection, opened with an extended CONNECT (RFC 8441), which the server's end enables.
 //! - **Events**: a `text/event-stream` of JSON events, each numbered by its `id` from `1`, read
-//!   on from after `Last-Event-ID` where it breaks ([`sse`]).
+//!   on from after `Last-Event-ID` where it breaks ([`sse`]). Over TCP, on a connection of its
+//!   own over HTTP/1.1, so that one held open takes none of the HTTP/2 connection's streams.
 //! - **Files**: a server's files under a path, over WebDAV ([`webdav`]): the server implements
 //!   `webdav::Filesystem` and hands each request to `webdav::serve`; a client asks for them
 //!   through `Client::webdav`.
