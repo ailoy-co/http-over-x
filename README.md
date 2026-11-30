@@ -171,7 +171,7 @@ Over TCP, a stream whose connection breaks is opened again after the last event 
 
 ## WebSockets
 
-A WebSocket is one stream of the HTTP/2 connection, opened with an extended CONNECT (RFC 8441), over TCP and stdio alike. It carries the headers given, and the credentials every request does. The server's route takes any method, since the opening is a `CONNECT`:
+Over TCP, a WebSocket is a connection of its own, upgraded from HTTP/1.1 (RFC 6455), as most servers and proxies take it. Over stdio, where there is one connection, it is a stream of the HTTP/2 connection, opened with an extended CONNECT (RFC 8441). Either way it carries the headers given, and the credentials every request does. The server's route takes any method, since over stdio the opening is a `CONNECT`, not a `GET`:
 
 ```rust
 use axum::{extract::ws::WebSocketUpgrade, routing::any};
@@ -194,7 +194,7 @@ socket.send(Message::Binary("hi".into())).await?;
 let echoed = socket.next().await;
 ```
 
-`serve_stdio`, `serve_tcp` and `serve_tls` enable extended CONNECT. Another server has to, as `axum::serve` does. Not in a browser yet.
+Over TCP, any WebSocket server works, `axum::serve` too. `serve_stdio` enables extended CONNECT. Not in a browser yet.
 
 ## Files (WebDAV)
 
@@ -306,6 +306,7 @@ The two ends share a few conventions, and a server on this crate follows them:
 | | |
 | --- | --- |
 | HTTP | HTTP/2, over TCP and stdio alike: agreed on as TLS opens over `https`, and spoken from the first byte (prior knowledge) over `http` and stdio. |
+| WebSockets | Over TCP, an HTTP/1.1 `Upgrade` (RFC 6455) on a connection of its own. Over stdio, an extended CONNECT (RFC 8441) on the HTTP/2 connection. |
 | Bodies | JSON, in and out. |
 | Refusals | The status, with `{"error": {"code": "...", "message": "..."}}`. Other members of `error` reach the client as they are. |
 | Refused for now | `429` and `503`, with `Retry-After` in seconds. A `429` whose `code` is `quota` with a `reason` other than `requests` is not sent again. A `503` whose `code` is `capacity` says nothing of the request was done. |

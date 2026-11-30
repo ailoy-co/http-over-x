@@ -1,5 +1,6 @@
-//! A WebSocket to an endpoint, over HTTP/2 as every request is: one stream of the connection,
-//! opened with an extended CONNECT (RFC 8441), over either transport.
+//! A WebSocket to an endpoint: over TCP, a connection of its own, upgraded from HTTP/1.1
+//! (RFC 6455), as servers and proxies between take it; over stdio, one stream of the HTTP/2
+//! connection, opened with an extended CONNECT (RFC 8441).
 
 use std::{
     pin::Pin,
@@ -8,12 +9,13 @@ use std::{
 
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
-use http::{HeaderMap, HeaderValue, Method, Version, header};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header};
 use hyper_util::rt::TokioIo;
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
         self,
+        handshake::{client::generate_key, derive_accept_key},
         protocol::{CloseFrame, Role, frame::coding::CloseCode},
     },
 };
@@ -39,8 +41,8 @@ pub struct Close {
 }
 
 /// A WebSocket to an endpoint, opened by [`Client::websocket`]: the messages it is sent as a
-/// [`Stream`], and those to send as a [`Sink`]. Dropped, its stream is reset, and the
-/// connection goes on.
+/// [`Stream`], and those to send as a [`Sink`]. Dropped, its connection closes over TCP; over
+/// stdio, its stream is reset, and the connection goes on.
 pub struct WebSocket {
     socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
     /// Whether the other end's close has been read: what fails after it, such as the answer
@@ -56,13 +58,36 @@ impl WebSocket {
         headers: HeaderMap,
         protocol: Option<&str>,
     ) -> Result<WebSocket, Error> {
-        let mut request = Self::opening(path, protocol)?;
+        // Over HTTP/1.1, the key the server answers with its accepting.
+        let key = client.transport.websocket_over_http1().then(generate_key);
+        let mut request = Self::opening(path, protocol, key.as_deref())?;
         for (name, value) in &headers {
             request.headers_mut().insert(name, value.clone());
         }
         let response = client.send(request).await?;
-        if !response.status().is_success() {
+        let status = response.status();
+        let opened = match key {
+            Some(_) => status == StatusCode::SWITCHING_PROTOCOLS,
+            None => status.is_success(),
+        };
+        if !opened && !status.is_success() {
             return Err(refused(response).await);
+        }
+        if !opened {
+            return Err(Error::Transport(format!(
+                "the WebSocket failed to open: the server answered {status}, not 101"
+            )));
+        }
+        if let Some(key) = key {
+            let accepted = response
+                .headers()
+                .get(header::SEC_WEBSOCKET_ACCEPT)
+                .is_some_and(|accept| accept == derive_accept_key(key.as_bytes()).as_str());
+            if !accepted {
+                return Err(Error::Transport(
+                    "the WebSocket failed to open: the server did not accept its key".into(),
+                ));
+            }
         }
         let upgraded = hyper::upgrade::on(response)
             .await
@@ -75,15 +100,29 @@ impl WebSocket {
         })
     }
 
-    /// The extended CONNECT that opens a WebSocket to `path`, offering `protocol` as its
-    /// subprotocol where there is one.
-    fn opening(path: &str, protocol: Option<&str>) -> Result<http::Request<Body>, Error> {
-        let mut request = http::Request::builder()
-            .method(Method::CONNECT)
+    /// The request that opens a WebSocket to `path`, offering `protocol` as its subprotocol
+    /// where there is one: with `key`, a `GET` that upgrades its HTTP/1.1 connection; without, an
+    /// extended CONNECT that opens a stream of the HTTP/2 one.
+    fn opening(
+        path: &str,
+        protocol: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<http::Request<Body>, Error> {
+        let request = http::Request::builder()
             .uri(format!("/{}", path.trim_start_matches('/')))
-            .version(Version::HTTP_2)
-            .header(header::SEC_WEBSOCKET_VERSION, "13")
-            .extension(hyper::ext::Protocol::from_static("websocket"));
+            .header(header::SEC_WEBSOCKET_VERSION, "13");
+        let mut request = match key {
+            Some(key) => request
+                .method(Method::GET)
+                .version(Version::HTTP_11)
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::UPGRADE, "websocket")
+                .header(header::SEC_WEBSOCKET_KEY, key),
+            None => request
+                .method(Method::CONNECT)
+                .version(Version::HTTP_2)
+                .extension(hyper::ext::Protocol::from_static("websocket")),
+        };
         if let Some(protocol) = protocol {
             let protocol = HeaderValue::from_str(protocol)
                 .map_err(|_| Error::Client(format!("not a subprotocol: {protocol:?}")))?;

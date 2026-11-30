@@ -1,7 +1,7 @@
 //! How a client reaches the server: one HTTP/2 request at a time, over TCP to a base URL
 //! ([`tcp`]) or over a child's stdin and stdout ([`stdio`]). A request and its response pass
-//! through as they are, extensions too, so a request that upgrades its stream, such as a
-//! WebSocket's extended CONNECT, is one like any other. What a transport needs of its own is
+//! through as they are, extensions too, so a request that upgrades its connection or its
+//! stream, as a WebSocket opens, is one like any other. What a transport needs of its own is
 //! here, such as TCP's credentials ([`credentials`]); what every request carries over either is
 //! [`Client`](super::Client)'s.
 
@@ -72,6 +72,13 @@ impl Transport {
     /// Whether a connection that breaks is made anew by the next request: over TCP. Over stdio,
     /// the one connection is the server's process, and gone with it.
     pub(super) fn reconnects(&self) -> bool {
+        matches!(self, Transport::Tcp(_))
+    }
+
+    /// Whether a WebSocket opens over HTTP/1.1, as a connection of its own that it upgrades
+    /// (RFC 6455): over TCP, since most servers and proxies take only that. Over stdio, the one
+    /// connection is HTTP/2, and a WebSocket opens as a stream of it (RFC 8441).
+    pub(super) fn websocket_over_http1(&self) -> bool {
         matches!(self, Transport::Tcp(_))
     }
 

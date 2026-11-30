@@ -23,8 +23,9 @@
 //!   command's token printed anew when it runs out or is refused; `Authorization: Basic`; or
 //!   the client's certificate, in mutual TLS. Over stdio, none.
 //! - **HTTP/2** over either transport: agreed on as TLS opens over `https`, and spoken from the
-//!   first byte over `http` and stdio. A WebSocket ([`websocket`]) is one stream of it, opened
-//!   with an extended CONNECT (RFC 8441), which the server's end enables.
+//!   first byte over `http` and stdio. A WebSocket ([`websocket`]) is a connection of its own
+//!   over TCP, upgraded from HTTP/1.1 (RFC 6455), and over stdio a stream of the one
+//!   connection, opened with an extended CONNECT (RFC 8441), which the server's end enables.
 //! - **Events**: a `text/event-stream` of JSON events, each numbered by its `id` from `1`, read
 //!   on from after `Last-Event-ID` where it breaks ([`sse`]).
 //! - **Files**: a server's files under a path, over WebDAV ([`webdav`]): the server implements

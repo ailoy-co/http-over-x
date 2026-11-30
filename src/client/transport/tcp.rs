@@ -1,7 +1,9 @@
 //! The client's end of HTTP over TCP: the server at a base URL, each endpoint a path under it,
-//! over HTTP/2 alone: agreed on as TLS opens over `https`, and spoken from the first byte over
-//! `http`. Natively over hyper, its connections pooled, through the proxy the environment names
-//! (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`); in a browser, through its fetch.
+//! over HTTP/2: agreed on as TLS opens over `https`, and spoken from the first byte over
+//! `http`. A request that upgrades its connection (`Upgrade`), as a WebSocket opens, goes over
+//! HTTP/1.1, which alone has one. Natively over hyper, its connections pooled, through the
+//! proxy the environment names (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`); in a browser, through
+//! its fetch.
 
 use std::net::IpAddr;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -269,7 +271,7 @@ mod native {
     use hyper_util::{
         client::{
             legacy::{
-                Client,
+                Client, ResponseFuture,
                 connect::{HttpConnector, proxy::Tunnel},
             },
             proxy::matcher::Matcher,
@@ -289,8 +291,24 @@ mod native {
     use super::Body;
     use crate::Error;
 
-    /// The connections requests go by, kept open and shared, each one HTTP/2.
-    pub(crate) type Pool = Client<hyper_rustls::HttpsConnector<Proxied>, Body>;
+    /// The connections requests go by, kept open and shared: HTTP/2's, and HTTP/1.1's for a
+    /// request that upgrades its connection (`Upgrade`), which HTTP/2 has none of.
+    #[derive(Clone)]
+    pub(crate) struct Pool {
+        http2: Client<hyper_rustls::HttpsConnector<Proxied>, Body>,
+        http1: Client<hyper_rustls::HttpsConnector<Proxied>, Body>,
+    }
+
+    impl Pool {
+        /// Send `request` over the connections it goes by.
+        pub(super) fn request(&self, request: http::Request<Body>) -> ResponseFuture {
+            if request.headers().contains_key(http::header::UPGRADE) {
+                self.http1.request(request)
+            } else {
+                self.http2.request(request)
+            }
+        }
+    }
 
     /// The crypto TLS is opened with: the one a server of this crate's serves with.
     pub(super) fn provider() -> Arc<CryptoProvider> {
@@ -299,14 +317,23 @@ mod native {
 
     /// A pool whose connections over `https` open TLS as `tls` has it.
     pub(super) fn pool(tls: ClientConfig) -> Pool {
-        let connector = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(tls)
+        let proxied = Proxied::from_env();
+        let http2 = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls.clone())
             .https_or_http()
             .enable_http2()
-            .wrap_connector(Proxied::from_env());
-        Client::builder(TokioExecutor::new())
-            .http2_only(true)
-            .build(connector)
+            .wrap_connector(proxied.clone());
+        let http1 = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(proxied);
+        Pool {
+            http2: Client::builder(TokioExecutor::new())
+                .http2_only(true)
+                .build(http2),
+            http1: Client::builder(TokioExecutor::new()).build(http1),
+        }
     }
 
     /// What TLS is opened with: the server's certificate checked by `verifier`, and the

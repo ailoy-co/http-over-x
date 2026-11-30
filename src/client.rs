@@ -243,11 +243,11 @@ impl Client {
     }
 
     /// Open a WebSocket to `path`, a path under the server's base, offering `protocol` as its
-    /// subprotocol where there is one: a stream of the one HTTP/2 connection over stdio, or of
-    /// one the pool keeps over TCP, opened with an extended CONNECT (RFC 8441), which the
-    /// server enables as [`serve_stdio`](crate::serve_stdio) and [`serve_tcp`](crate::serve_tcp)
-    /// do. It carries `headers`, and the credentials every request does, read now. A refusal
-    /// is answered as [`send`](Self::send)'s is, a `401` opened again at once and once with a
+    /// subprotocol where there is one: over TCP, a connection of its own, upgraded from
+    /// HTTP/1.1 (RFC 6455); over stdio, a stream of the one HTTP/2 connection, opened with an
+    /// extended CONNECT (RFC 8441), which [`serve_stdio`](crate::serve_stdio) enables. It
+    /// carries `headers`, and the credentials every request does, read now. A refusal is
+    /// answered as [`send`](Self::send)'s is, a `401` opened again at once and once with a
     /// token a command prints anew. Not in a browser.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn websocket(

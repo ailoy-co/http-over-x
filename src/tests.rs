@@ -644,9 +644,9 @@ async fn events_reopen_after_early_end(#[values(Tcp, Stdio)] over: Over) {
     );
 }
 
-/// A WebSocket carries messages both ways as one stream of the HTTP/2 connection, with the
-/// subprotocol offered and the headers given; the server closing it ends its
-/// stream.
+/// A WebSocket carries messages both ways, with the subprotocol offered and the headers given:
+/// over TCP, a connection of its own upgraded from HTTP/1.1, and over stdio, a stream of the
+/// HTTP/2 connection. The server closing it ends its stream.
 #[rstest]
 #[tokio::test]
 async fn websocket(#[values(Tcp, Stdio)] over: Over) {
@@ -655,13 +655,13 @@ async fn websocket(#[values(Tcp, Stdio)] over: Over) {
 
     use crate::websocket::{Close, Message};
 
-    let echo = |upgrade: WebSocketUpgrade, headers: HeaderMap| async move {
+    let echo = |version: ::http::Version, upgrade: WebSocketUpgrade, headers: HeaderMap| async move {
         let project = headers["x-project"].to_str().unwrap().to_owned();
         upgrade
             .protocols(["tcp"])
-            .on_upgrade(|mut socket| async move {
+            .on_upgrade(move |mut socket| async move {
                 let protocol = socket.protocol().map(|p| p.to_str().unwrap().to_owned());
-                let said = format!("{project} {}", protocol.unwrap_or_default());
+                let said = format!("{project} {version:?} {}", protocol.unwrap_or_default());
                 socket.send(Ws::Text(said.into())).await.unwrap();
                 while let Some(Ok(Ws::Binary(bytes))) = socket.recv().await {
                     if bytes.is_empty() {
@@ -676,7 +676,11 @@ async fn websocket(#[values(Tcp, Stdio)] over: Over) {
                 let _ = socket.send(Ws::Close(Some(close))).await;
             })
     };
-    // An extended CONNECT is a CONNECT, not a GET.
+    let version = match over {
+        Tcp => "HTTP/1.1",
+        Stdio => "HTTP/2.0",
+    };
+    // Over stdio, an extended CONNECT is a CONNECT, not a GET.
     let client = over.client(Router::new().route("/echo", any(echo))).await;
     let project = HeaderMap::from_iter([(
         HeaderName::from_static("x-project"),
@@ -688,7 +692,7 @@ async fn websocket(#[values(Tcp, Stdio)] over: Over) {
         .await
         .unwrap();
     let said = socket.next().await.unwrap().unwrap();
-    assert_eq!(said, Message::Text("p tcp".into()));
+    assert_eq!(said, Message::Text(format!("p {version} tcp")));
     socket.send(Message::Binary("hi".into())).await.unwrap();
     assert_eq!(
         socket.next().await.unwrap().unwrap(),
@@ -706,7 +710,7 @@ async fn websocket(#[values(Tcp, Stdio)] over: Over) {
     let after = socket.next().await;
     assert!(after.is_none(), "{after:?}");
 
-    // Two at once, on the one connection.
+    // Two at once: over TCP, a connection each; over stdio, on the one connection.
     let mut first = client
         .websocket("/echo", project.clone(), None)
         .await
@@ -718,7 +722,7 @@ async fn websocket(#[values(Tcp, Stdio)] over: Over) {
     for socket in [&mut first, &mut second] {
         assert_eq!(
             socket.next().await.unwrap().unwrap(),
-            Message::Text("p ".into())
+            Message::Text(format!("p {version} "))
         );
     }
     second.send(Message::Binary("2".into())).await.unwrap();
