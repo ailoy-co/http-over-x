@@ -9,7 +9,7 @@ use std::sync::{
 
 use ::http::{
     HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
-    header::{CONTENT_TYPE, RETRY_AFTER},
+    header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER},
 };
 use axum::{
     Json, Router,
@@ -304,9 +304,13 @@ async fn event_stream(#[values(Tcp, Stdio)] over: Over) {
 }
 
 /// Over TCP, an event stream held open leaves the requests beside it unhindered, however few
-/// streams the server lets an HTTP/2 connection have at once: here one.
+/// streams the server lets an HTTP/2 connection have at once: here one. So does one asked for
+/// beside another type, as a request answered either way asks.
+#[rstest]
 #[tokio::test]
-async fn event_stream_takes_no_stream_of_the_requests() {
+async fn event_stream_takes_no_stream_of_the_requests(
+    #[values("text/event-stream", "text/event-stream, application/json")] accept: &str,
+) {
     use hyper_util::{
         rt::{TokioExecutor, TokioIo},
         server::conn::auto,
@@ -342,10 +346,12 @@ async fn event_stream_takes_no_stream_of_the_requests() {
     let client = Client::connect(&url, Auth::None).unwrap();
 
     log.push(Line::Stdout("a".into()));
+    let mut asked = HeaderMap::new();
+    asked.insert(ACCEPT, accept.parse().unwrap());
     let mut entries = std::pin::pin!(sse::events::<Line, _, _>(
         &client,
         "/jobs/j/events".into(),
-        HeaderMap::new(),
+        asked,
         None,
         |_: Option<&sse::Event<Line>>| async { Ok(false) },
     ));

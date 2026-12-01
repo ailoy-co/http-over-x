@@ -307,9 +307,7 @@ mod native {
         pub(super) fn request(&self, request: http::Request<Body>) -> ResponseFuture {
             let headers = request.headers();
             let held_open = headers.contains_key(http::header::UPGRADE)
-                || headers
-                    .get(http::header::ACCEPT)
-                    .is_some_and(|accept| accept == "text/event-stream");
+                || crate::sse::accepts_event_stream(headers);
             if held_open {
                 self.http1.request(request)
             } else {
