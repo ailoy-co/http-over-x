@@ -755,6 +755,7 @@ async fn websocket(#[values(Tcp, Stdio)] over: Over) {
         .websocket("/echo", project.clone(), Some("tcp"))
         .await
         .unwrap();
+    assert_eq!(socket.protocol(), Some("tcp"));
     let said = socket.next().await.unwrap().unwrap();
     assert_eq!(said, Message::Text(format!("p {version} tcp")));
     socket.send(Message::Binary("hi".into())).await.unwrap();
@@ -773,6 +774,18 @@ async fn websocket(#[values(Tcp, Stdio)] over: Over) {
     );
     let after = socket.next().await;
     assert!(after.is_none(), "{after:?}");
+
+    // Of several offered, the one the server takes; none where it takes none of them.
+    for (offered, chosen) in [("tcp.v2, tcp", Some("tcp")), ("tcp.v2", None)] {
+        let mut socket = client
+            .websocket("/echo", project.clone(), Some(offered))
+            .await
+            .unwrap();
+        assert_eq!(socket.protocol(), chosen);
+        let said = socket.next().await.unwrap().unwrap();
+        let chosen = chosen.unwrap_or_default();
+        assert_eq!(said, Message::Text(format!("p {version} {chosen}")));
+    }
 
     // Two at once: over TCP, a connection each; over stdio, on the one connection.
     let mut first = client

@@ -194,6 +194,8 @@ socket.send(Message::Binary("hi".into())).await?;
 let echoed = socket.next().await;
 ```
 
+The last argument is the subprotocol to offer, or several separated by commas, and `socket.protocol()` is the one the server chose.
+
 Over TCP, any WebSocket server works, `axum::serve` too. `serve_stdio` enables extended CONNECT. Not in a browser yet.
 
 ## Files (WebDAV)

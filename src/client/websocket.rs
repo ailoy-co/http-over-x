@@ -45,6 +45,8 @@ pub struct Close {
 /// stdio, its stream is reset, and the connection goes on.
 pub struct WebSocket {
     socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
+    /// The subprotocol the server answered.
+    protocol: Option<HeaderValue>,
     /// Whether the other end's close has been read: what fails after it, such as the answer
     /// to it on a stream the other end has let go of, is the end.
     closed: bool,
@@ -89,6 +91,10 @@ impl WebSocket {
                 ));
             }
         }
+        let protocol = response
+            .headers()
+            .get(header::SEC_WEBSOCKET_PROTOCOL)
+            .cloned();
         let upgraded = hyper::upgrade::on(response)
             .await
             .map_err(|e| Error::Transport(format!("the WebSocket failed to open: {e}")))?;
@@ -96,8 +102,14 @@ impl WebSocket {
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Client, None).await;
         Ok(WebSocket {
             socket,
+            protocol,
             closed: false,
         })
+    }
+
+    /// The subprotocol the server chose of those offered, if it named one.
+    pub fn protocol(&self) -> Option<&str> {
+        self.protocol.as_ref()?.to_str().ok()
     }
 
     /// The request that opens a WebSocket to `path`, offering `protocol` as its subprotocol
